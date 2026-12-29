@@ -13,6 +13,7 @@
       alias CFDictionaryRef = Void*
       alias CFMutableDictionaryRef = Void*
       alias CFStringRef = Void*
+      alias CFDataRef = Void*
       alias CFNumberRef = Void*
       alias CFBooleanRef = Void*
       alias CFIndex = LibC::Long
@@ -57,6 +58,7 @@
       $kCFTypeDictionaryKeyCallBacks : Void*
       $kCFTypeDictionaryValueCallBacks : Void*
 
+      fun cf_retain = CFRetain(cf : CFTypeRef) : CFTypeRef
       fun cf_release = CFRelease(cf : CFTypeRef) : Void
       fun cf_dictionary_create_mutable = CFDictionaryCreateMutable(
         allocator : CFAllocatorRef,
@@ -65,9 +67,15 @@
         value_callbacks : Void*,
       ) : CFMutableDictionaryRef
       fun cf_dictionary_set_value = CFDictionarySetValue(dict : CFMutableDictionaryRef, key : Void*, value : Void*) : Void
+      fun cf_dictionary_get_value = CFDictionaryGetValue(dict : CFDictionaryRef, key : Void*) : Void*
       fun cf_number_create = CFNumberCreate(allocator : CFAllocatorRef, the_type : CFIndex, value_ptr : Void*) : CFNumberRef
+      fun cf_data_create = CFDataCreate(allocator : CFAllocatorRef, bytes : UInt8*, length : CFIndex) : CFDataRef
+      fun cf_data_get_byte_ptr = CFDataGetBytePtr(data : CFDataRef) : UInt8*
+      fun cf_data_get_length = CFDataGetLength(data : CFDataRef) : CFIndex
+      fun cf_string_create_with_c_string = CFStringCreateWithCString(alloc : CFAllocatorRef, c_str : LibC::Char*, encoding : UInt32) : CFStringRef
 
       $kCVPixelBufferPixelFormatTypeKey : CFStringRef
+      $kCVPixelBufferIOSurfacePropertiesKey : CFStringRef
 
       fun cv_pixel_buffer_create = CVPixelBufferCreate(
         allocator : CFAllocatorRef,
@@ -85,7 +93,23 @@
       fun cv_pixel_buffer_get_base_address_of_plane = CVPixelBufferGetBaseAddressOfPlane(buf : CVPixelBufferRef, plane_index : LibC::SizeT) : UInt8*
       fun cv_pixel_buffer_get_bytes_per_row_of_plane = CVPixelBufferGetBytesPerRowOfPlane(buf : CVPixelBufferRef, plane_index : LibC::SizeT) : LibC::SizeT
       fun cv_pixel_buffer_get_height_of_plane = CVPixelBufferGetHeightOfPlane(buf : CVPixelBufferRef, plane_index : LibC::SizeT) : LibC::SizeT
+      fun cv_pixel_buffer_get_io_surface = CVPixelBufferGetIOSurface(buf : CVPixelBufferRef) : Void*
 
+      $kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms : CFStringRef
+
+      fun cm_format_description_get_extension = CMFormatDescriptionGetExtension(
+        desc : CMFormatDescriptionRef,
+        extension_key : CFStringRef,
+      ) : CFTypeRef
+
+      fun cm_video_format_description_create = CMVideoFormatDescriptionCreate(
+        allocator : CFAllocatorRef,
+        codec_type : OSType,
+        width : Int32,
+        height : Int32,
+        extensions : CFDictionaryRef,
+        format_description_out : CMVideoFormatDescriptionRef*,
+      ) : OSStatus
       fun cm_video_format_description_create_from_h264_parameter_sets = CMVideoFormatDescriptionCreateFromH264ParameterSets(
         allocator : CFAllocatorRef,
         parameter_set_count : LibC::SizeT,
@@ -199,7 +223,21 @@
     PIXEL_FORMAT_NV12_FULL  = 0x34323066_u32 # '420f'
     CODEC_H264              = 0x61766331_u32 # 'avc1'
     CODEC_HEVC              = 0x68766331_u32 # 'hvc1'
+    CODEC_VP9               = 0x76703039_u32 # 'vp09'
+    CODEC_AV1               = 0x61763031_u32 # 'av01'
     CF_NUMBER_SINT32        =          3_i64
+    CF_STRING_ENCODING_UTF8 = 0x08000100_u32
+
+    private lib LibVTDL
+      RTLD_DEFAULT = Pointer(Void).new(UInt64::MAX - 1_u64) # (void*)-2 on macOS
+      fun dlsym(handle : Void*, symbol : LibC::Char*) : Void*
+    end
+
+    alias VTIsHWDecodeFn = (UInt32) -> UInt8
+    alias VTRegSupplementalFn = (UInt32) -> Void
+
+    @@supplemental_registered = Set(UInt32).new
+    @@hw_decode_probe_cache = Hash(UInt32, Bool).new
 
     def self.available? : Bool
       true
@@ -210,11 +248,45 @@
     end
 
     def self.decode_supported?(codec : String) : Bool
-      {"avc1", "avc3", "hvc1", "hev1"}.includes?(codec)
+      case codec
+      when "avc1", "avc3", "hvc1", "hev1"
+        true
+      when "vp09", "vp9"
+        probe_hw_decode_supported(CODEC_VP9)
+      when "av01", "av1"
+        probe_hw_decode_supported(CODEC_AV1)
+      else
+        false
+      end
     end
 
     def self.encode_supported?(codec : String) : Bool
       {"avc1", "hvc1"}.includes?(codec)
+    end
+
+    protected def self.register_supplemental_decoder(codec_type : UInt32) : Nil
+      return if @@supplemental_registered.includes?(codec_type)
+      @@supplemental_registered.add(codec_type)
+      sym = LibVTDL.dlsym(LibVTDL::RTLD_DEFAULT, "VTRegisterSupplementalVideoDecoderIfAvailable")
+      return if sym.null?
+      fn = VTRegSupplementalFn.new(sym, Pointer(Void).null)
+      fn.call(codec_type)
+    end
+
+    protected def self.probe_hw_decode_supported(codec_type : UInt32) : Bool
+      if cached = @@hw_decode_probe_cache[codec_type]?
+        return cached
+      end
+      register_supplemental_decoder(codec_type)
+      sym = LibVTDL.dlsym(LibVTDL::RTLD_DEFAULT, "VTIsHardwareDecodeSupported")
+      supported = if sym.null?
+                    false
+                  else
+                    fn = VTIsHWDecodeFn.new(sym, Pointer(Void).null)
+                    fn.call(codec_type) != 0_u8
+                  end
+      @@hw_decode_probe_cache[codec_type] = supported
+      supported
     end
 
     protected def self.make_cmtime(seconds : Float64, timescale : Int32 = 90_000) : LibVideoToolbox::CMTime
@@ -236,16 +308,19 @@
       getter codec : String
       getter nal_length_size : Int32
       getter? closed : Bool = false
+      property? zero_copy : Bool = false
 
       @format_desc : LibVideoToolbox::CMVideoFormatDescriptionRef = Pointer(Void).null
       @session : LibVideoToolbox::VTDecompressionSessionRef = Pointer(Void).null
-      @pending_frames = [] of Kino::Video::Frame
+      @pending_buffer : LibVideoToolbox::CVImageBufferRef = Pointer(Void).null
+      @pending_pts : LibVideoToolbox::CMTime = LibVideoToolbox::CMTime.new
+      @pending_duration : LibVideoToolbox::CMTime = LibVideoToolbox::CMTime.new
       @last_status : Int32 = 0
       @current_index : Int32 = 0
       @current_keyframe : Bool = false
       @self_box : Pointer(Void) = Pointer(Void).null
 
-      def initialize(@codec : String, codec_config : Bytes)
+      def initialize(@codec : String, codec_config : Bytes = Bytes.empty, *, @width : Int32 = 0, @height : Int32 = 0)
         @nal_length_size = 4
         @self_box = Box.box(self)
         create_format_description!(codec_config)
@@ -257,7 +332,7 @@
         raise Error.new("VideoDecoder is closed") if @closed
         return if sample.empty?
 
-        @pending_frames.clear
+        release_pending_buffer
         @last_status = 0
         @current_index = index
         @current_keyframe = keyframe
@@ -279,12 +354,56 @@
 
         raise Error.new("VTDecompressionSessionDecodeFrame failed (#{decode_status})") unless decode_status == 0
         raise Error.new("VideoToolbox decode callback error (#{@last_status})") unless @last_status == 0
-        @pending_frames.shift?
+
+        buf = @pending_buffer
+        return if buf.null?
+        @pending_buffer = Pointer(Void).null
+
+        if @zero_copy
+          io_surface = LibVideoToolbox.cv_pixel_buffer_get_io_surface(buf)
+          unless io_surface.null?
+            width = LibVideoToolbox.cv_pixel_buffer_get_width(buf).to_i32
+            height = LibVideoToolbox.cv_pixel_buffer_get_height(buf).to_i32
+            fmt_type = LibVideoToolbox.cv_pixel_buffer_get_pixel_format_type(buf)
+            color_range = fmt_type == PIXEL_FORMAT_NV12_FULL ? ColorRange::Full : ColorRange::Limited
+            pts_sec = @pending_pts.timescale > 0 ? @pending_pts.value.to_f64 / @pending_pts.timescale.to_f64 : 0.0
+            dur_sec = @pending_duration.timescale > 0 ? @pending_duration.value.to_f64 / @pending_duration.timescale.to_f64 : 0.0
+            surface = Kino::Video::NativeSurface.new(buf, io_surface, width, height) do |ptr|
+              LibVideoToolbox.cf_release(ptr)
+            end
+            return Kino::Video::Frame.new(
+              width,
+              height,
+              PixelFormat::NV12,
+              [] of Bytes,
+              [] of Int32,
+              pts: pts_sec,
+              duration: dur_sec,
+              index: @current_index,
+              keyframe: @current_keyframe,
+              color_space: ColorSpace::BT709,
+              color_range: color_range,
+              native_surface: surface,
+            )
+          end
+        end
+
+        begin
+          LibVideoToolbox.cv_pixel_buffer_lock_base_address(buf, 1_u64)
+          begin
+            extract_nv12_frame(buf, @pending_pts, @pending_duration)
+          ensure
+            LibVideoToolbox.cv_pixel_buffer_unlock_base_address(buf, 1_u64)
+          end
+        ensure
+          LibVideoToolbox.cf_release(buf)
+        end
       end
 
       def close : Nil
         return if @closed
         @closed = true
+        release_pending_buffer
         unless @session.null?
           LibVideoToolbox.vt_decompression_session_invalidate(@session)
           LibVideoToolbox.cf_release(@session)
@@ -300,6 +419,17 @@
         close
       end
 
+      private def release_pending_buffer : Nil
+        buf = @pending_buffer
+        unless buf.null?
+          @pending_buffer = Pointer(Void).null
+          LibVideoToolbox.cf_release(buf)
+        end
+      end
+
+      # Invoked on VideoToolbox's foreign GCD thread: MUST NOT perform any
+      # Crystal GC allocations! Retain the CVPixelBuffer and hand it off to
+      # the Crystal caller thread in `#decode_sample`.
       protected def handle_decoded_buffer(
         status : Int32,
         image_buffer : LibVideoToolbox::CVImageBufferRef,
@@ -311,12 +441,11 @@
           return
         end
 
-        LibVideoToolbox.cv_pixel_buffer_lock_base_address(image_buffer, 1_u64)
-        begin
-          @pending_frames << extract_nv12_frame(image_buffer, pts, duration)
-        ensure
-          LibVideoToolbox.cv_pixel_buffer_unlock_base_address(image_buffer, 1_u64)
-        end
+        release_pending_buffer
+        LibVideoToolbox.cf_retain(image_buffer)
+        @pending_buffer = image_buffer
+        @pending_pts = pts
+        @pending_duration = duration
       end
 
       private def extract_nv12_frame(
@@ -406,11 +535,94 @@
       end
 
       private def create_format_description!(config : Bytes) : Nil
-        if {"hvc1", "hev1"}.includes?(@codec)
+        case @codec
+        when "hvc1", "hev1"
           create_hevc_format_description!(config)
+        when "vp09", "vp9"
+          create_vp9_format_description!(config)
+        when "av01", "av1"
+          create_av1_format_description!(config)
         else
           create_h264_format_description!(config)
         end
+      end
+
+      private def create_vp9_format_description!(vpcc : Bytes) : Nil
+        unless Kino::HW.probe_hw_decode_supported(CODEC_VP9)
+          raise Error.new("VideoToolbox VP9 hardware decoding is not supported on this system")
+        end
+        raise Error.new("VP9 VideoDecoder requires positive width and height") unless @width > 0 && @height > 0
+
+        # VideoToolbox expects the 12-byte FullBox vpcC payload (4-byte version/flags + 8-byte record).
+        atom_bytes = if vpcc.empty?
+                       Bytes[1_u8, 0_u8, 0_u8, 0_u8, 0_u8, 10_u8, 0x80_u8, 1_u8, 1_u8, 1_u8, 0_u8, 0_u8]
+                     elsif vpcc.size == 8
+                       buf = Bytes.new(12)
+                       buf[0] = 1_u8
+                       buf[4, 8].copy_from(vpcc)
+                       buf
+                     else
+                       vpcc
+                     end
+        create_atom_format_description!(CODEC_VP9, "vpcC", atom_bytes)
+      end
+
+      private def create_av1_format_description!(av1c : Bytes) : Nil
+        unless Kino::HW.probe_hw_decode_supported(CODEC_AV1)
+          raise Error.new("VideoToolbox AV1 hardware decoding is not supported on this system")
+        end
+        raise Error.new("AV1 VideoDecoder requires positive width and height") unless @width > 0 && @height > 0
+
+        atom_bytes = av1c.empty? ? Bytes[0x81_u8, 0x04_u8, 0x0C_u8, 0x00_u8] : av1c
+        create_atom_format_description!(CODEC_AV1, "av1C", atom_bytes)
+      end
+
+      private def create_atom_format_description!(codec_type : UInt32, atom_name : String, atom_bytes : Bytes) : Nil
+        atoms = LibVideoToolbox.cf_dictionary_create_mutable(
+          Pointer(Void).null,
+          1_i64,
+          pointerof(LibVideoToolbox.kCFTypeDictionaryKeyCallBacks).as(Void*),
+          pointerof(LibVideoToolbox.kCFTypeDictionaryValueCallBacks).as(Void*),
+        )
+        key_str = LibVideoToolbox.cf_string_create_with_c_string(
+          Pointer(Void).null,
+          atom_name.to_unsafe,
+          CF_STRING_ENCODING_UTF8,
+        )
+        data_ref = LibVideoToolbox.cf_data_create(
+          Pointer(Void).null,
+          atom_bytes.to_unsafe,
+          atom_bytes.size.to_i64,
+        )
+        LibVideoToolbox.cf_dictionary_set_value(atoms, key_str, data_ref)
+
+        extensions = LibVideoToolbox.cf_dictionary_create_mutable(
+          Pointer(Void).null,
+          1_i64,
+          pointerof(LibVideoToolbox.kCFTypeDictionaryKeyCallBacks).as(Void*),
+          pointerof(LibVideoToolbox.kCFTypeDictionaryValueCallBacks).as(Void*),
+        )
+        LibVideoToolbox.cf_dictionary_set_value(
+          extensions,
+          LibVideoToolbox.kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
+          atoms,
+        )
+
+        desc = Pointer(Void).null
+        status = LibVideoToolbox.cm_video_format_description_create(
+          Pointer(Void).null,
+          codec_type,
+          @width,
+          @height,
+          extensions,
+          pointerof(desc),
+        )
+        LibVideoToolbox.cf_release(extensions)
+        LibVideoToolbox.cf_release(atoms)
+        LibVideoToolbox.cf_release(data_ref)
+        LibVideoToolbox.cf_release(key_str)
+        raise Error.new("CMVideoFormatDescriptionCreate failed (#{status})") unless status == 0
+        @format_desc = desc
       end
 
       private def create_h264_format_description!(avcc : Bytes) : Nil
@@ -453,13 +665,20 @@
       private def create_session! : Nil
         attrs = LibVideoToolbox.cf_dictionary_create_mutable(
           Pointer(Void).null,
-          1_i64,
+          2_i64,
           pointerof(LibVideoToolbox.kCFTypeDictionaryKeyCallBacks).as(Void*),
           pointerof(LibVideoToolbox.kCFTypeDictionaryValueCallBacks).as(Void*),
         )
         pixel_fmt = PIXEL_FORMAT_NV12_VIDEO.to_i32
         fmt_num = LibVideoToolbox.cf_number_create(Pointer(Void).null, CF_NUMBER_SINT32, pointerof(pixel_fmt).as(Void*))
         LibVideoToolbox.cf_dictionary_set_value(attrs, LibVideoToolbox.kCVPixelBufferPixelFormatTypeKey, fmt_num)
+        io_surface_props = LibVideoToolbox.cf_dictionary_create_mutable(
+          Pointer(Void).null,
+          0_i64,
+          pointerof(LibVideoToolbox.kCFTypeDictionaryKeyCallBacks).as(Void*),
+          pointerof(LibVideoToolbox.kCFTypeDictionaryValueCallBacks).as(Void*),
+        )
+        LibVideoToolbox.cf_dictionary_set_value(attrs, LibVideoToolbox.kCVPixelBufferIOSurfacePropertiesKey, io_surface_props)
 
         cb_fn = LibVideoToolbox::DecompressionCallback.new do |ref_con, _src_ref, status, _flags, image_buf, pts, dur|
           decoder = Box(VideoDecoder).unbox(ref_con)
@@ -479,6 +698,7 @@
           pointerof(record),
           pointerof(session),
         )
+        LibVideoToolbox.cf_release(io_surface_props)
         LibVideoToolbox.cf_release(fmt_num)
         LibVideoToolbox.cf_release(attrs)
         raise Error.new("VTDecompressionSessionCreate failed (#{status})") unless status == 0
@@ -549,6 +769,7 @@
       getter bitrate : Int32
       getter codec : String
       getter avcc_config : Bytes = Bytes.empty
+      getter hvcc_config : Bytes = Bytes.empty
       getter? closed : Bool = false
 
       @session : LibVideoToolbox::VTCompressionSessionRef = Pointer(Void).null
@@ -613,6 +834,7 @@
         end
 
         extract_avcc_if_needed(sample_buf) if @avcc_config.empty? && @codec == "avc1"
+        extract_hvcc_if_needed(sample_buf) if @hvcc_config.empty? && (@codec == "hvc1" || @codec == "hev1")
         payload = extract_sample_payload(sample_buf)
         return if payload.empty?
 
@@ -750,14 +972,49 @@
         @avcc_config = AnnexB.build_avcc(sps, pps, nal_len)
       end
 
+      private def extract_hvcc_if_needed(sample_buf : LibVideoToolbox::CMSampleBufferRef) : Nil
+        desc = LibVideoToolbox.cm_sample_buffer_get_format_description(sample_buf)
+        return if desc.null?
+
+        atoms = LibVideoToolbox.cm_format_description_get_extension(
+          desc,
+          LibVideoToolbox.kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
+        )
+        return if atoms.null?
+
+        key_str = LibVideoToolbox.cf_string_create_with_c_string(
+          Pointer(Void).null,
+          "hvcC".to_unsafe,
+          CF_STRING_ENCODING_UTF8,
+        )
+        begin
+          data_ref = LibVideoToolbox.cf_dictionary_get_value(atoms, key_str)
+          return if data_ref.null?
+          len = LibVideoToolbox.cf_data_get_length(data_ref).to_i32
+          ptr = LibVideoToolbox.cf_data_get_byte_ptr(data_ref)
+          return if len <= 0 || ptr.null?
+          buf = Bytes.new(len)
+          buf.copy_from(ptr, len)
+          @hvcc_config = buf
+        ensure
+          LibVideoToolbox.cf_release(key_str)
+        end
+      end
+
       private def contains_idr_nal?(avcc_payload : Bytes) : Bool
         pos = 0
+        hevc = @codec == "hvc1" || @codec == "hev1"
         while pos + 4 <= avcc_payload.size
           nal_len = IO::ByteFormat::BigEndian.decode(UInt32, avcc_payload[pos, 4]).to_i32
           pos += 4
           break if nal_len <= 0 || pos + nal_len > avcc_payload.size
-          nal_type = avcc_payload[pos] & 0x1F_u8
-          return true if nal_type == 5_u8
+          if hevc
+            nal_type = (avcc_payload[pos] >> 1) & 0x3F_u8
+            return true if nal_type >= 16_u8 && nal_type <= 21_u8
+          else
+            nal_type = avcc_payload[pos] & 0x1F_u8
+            return true if nal_type == 5_u8
+          end
           pos += nal_len
         end
         false

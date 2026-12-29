@@ -149,4 +149,234 @@ describe Kino::HW do
       h264_tmp.delete
     end
   end
+
+  it "probes VP9 and AV1 decode support cleanly without crashing" do
+    Kino::HW.decode_supported?("vp09").should eq(Kino::HW.decode_supported?("vp9"))
+    Kino::HW.decode_supported?("av01").should eq(Kino::HW.decode_supported?("av1"))
+    Kino::HW.decode_supported?("unknown_codec").should be_false
+
+    if Kino::HW.available?
+      Kino::HW.decode_supported?("avc1").should be_true
+      Kino::HW.decode_supported?("avc3").should be_true
+      Kino::HW.decode_supported?("hvc1").should be_true
+      Kino::HW.decode_supported?("hev1").should be_true
+    end
+  end
+
+  it "alpha-blends RGBA overlays onto frames with clipping via Frame#composite_rgba" do
+    width = 8
+    height = 6
+    base_rgba = Bytes.new(width * height * 4)
+    (width * height).times do |i|
+      base_rgba[i * 4] = 20_u8
+      base_rgba[i * 4 + 1] = 40_u8
+      base_rgba[i * 4 + 2] = 60_u8
+      base_rgba[i * 4 + 3] = 255_u8
+    end
+    base = Kino::Video::Frame.from_rgba(base_rgba, width, height, pts: 1.25, duration: 0.04, index: 7, keyframe: true)
+
+    # 4x4 overlay: top-left opaque red, top-right 50% green, bottom-left transparent, bottom-right opaque blue
+    ov_w = 4
+    ov_h = 4
+    overlay = Bytes.new(ov_w * ov_h * 4, 0_u8)
+    # (0,0) opaque red
+    overlay[0] = 200_u8; overlay[1] = 0_u8; overlay[2] = 0_u8; overlay[3] = 255_u8
+    # (1,0) ~50% green (alpha=128)
+    overlay[4] = 0_u8; overlay[5] = 200_u8; overlay[6] = 0_u8; overlay[7] = 128_u8
+    # (2,0) fully transparent (alpha=0)
+    overlay[8] = 255_u8; overlay[9] = 255_u8; overlay[10] = 255_u8; overlay[11] = 0_u8
+
+    comp = base.composite_rgba(overlay, 2, 1, ov_w, ov_h)
+    comp.pixel_format.should eq(Kino::Video::PixelFormat::RGBA8)
+    comp.width.should eq(width)
+    comp.height.should eq(height)
+    comp.pts.should eq(1.25)
+    comp.duration.should eq(0.04)
+    comp.index.should eq(7)
+    comp.keyframe?.should be_true
+
+    out = comp.to_rgba
+    # Unchanged background pixel at (0,0)
+    out[0].should eq(20_u8)
+    out[1].should eq(40_u8)
+    out[2].should eq(60_u8)
+    out[3].should eq(255_u8)
+
+    # Opaque red at (2,1)
+    p_red = (1 * width + 2) * 4
+    out[p_red].should eq(200_u8)
+    out[p_red + 1].should eq(0_u8)
+    out[p_red + 2].should eq(0_u8)
+    out[p_red + 3].should eq(255_u8)
+
+    # ~50% green at (3,1)
+    p_half = (1 * width + 3) * 4
+    out[p_half].should eq(((0 * 128 + 20 * 127 + 127) // 255).to_u8)
+    out[p_half + 1].should eq(((200 * 128 + 40 * 127 + 127) // 255).to_u8)
+    out[p_half + 2].should eq(((0 * 128 + 60 * 127 + 127) // 255).to_u8)
+    out[p_half + 3].should eq(255_u8)
+
+    # Transparent pixel at (4,1) remains untouched background
+    p_trans = (1 * width + 4) * 4
+    out[p_trans].should eq(20_u8)
+    out[p_trans + 1].should eq(40_u8)
+    out[p_trans + 2].should eq(60_u8)
+
+    # Original frame buffer was not mutated
+    base.planes[0][p_red].should eq(20_u8)
+
+    # Clipping at negative and overflowing coordinates does not raise
+    clipped = base.composite_rgba(overlay, -1, -1, ov_w, ov_h)
+    clipped_out = clipped.to_rgba
+    # Overlay pixel (1,1) is transparent, (1,0) was clipped by y=-1, so (0,0) stays background
+    clipped_out[0].should eq(20_u8)
+
+    offscreen = base.composite_rgba(overlay, 100, 100, ov_w, ov_h)
+    offscreen.to_rgba.should eq(base_rgba)
+  end
+
+  it "hardware-decodes ffmpeg VP9 samples via VideoToolbox when supported" do
+    next unless Kino::HW.available? && Kino::HW.decode_supported?("vp09")
+    ffmpeg = Process.find_executable("ffmpeg")
+    next unless ffmpeg
+
+    mp4_tmp = File.tempfile("kino-hw-vp9", ".mp4")
+    begin
+      status = Process.run(
+        ffmpeg,
+        [
+          "-y", "-v", "error",
+          "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30:duration=0.2",
+          "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p",
+          mp4_tmp.path,
+        ],
+        output: Process::Redirect::Close,
+        error: Process::Redirect::Close,
+      )
+      next unless status.success?
+
+      mp4_bytes = File.read(mp4_tmp.path).to_slice
+      vpcc = extract_mp4_box(mp4_bytes, "vpcC") || raise "missing vpcC box"
+      samples = extract_mp4_samples(mp4_bytes)
+      samples.size.should be >= 4
+
+      frames = [] of Kino::Video::Frame
+      dec = Kino::HW::VideoDecoder.new("vp09", vpcc, width: 160, height: 120)
+      begin
+        samples.each_with_index do |sample, idx|
+          if frame = dec.decode_sample(sample, pts: idx / 30.0, duration: 1.0 / 30.0, index: idx, keyframe: idx == 0)
+            frames << frame
+          end
+        end
+      ensure
+        dec.close
+      end
+
+      frames.size.should be >= 4
+      frames.first.width.should eq(160)
+      frames.first.height.should eq(120)
+      frames.first.pixel_format.should eq(Kino::Video::PixelFormat::NV12)
+      rgba = frames.first.to_rgba
+      rgba.any? { |byte| byte != 0_u8 && byte != 255_u8 }.should be_true
+    ensure
+      mp4_tmp.delete
+    end
+  end
+
+  it "hardware-decodes ffmpeg AV1 samples via VideoToolbox when supported" do
+    next unless Kino::HW.available? && Kino::HW.decode_supported?("av01")
+    ffmpeg = Process.find_executable("ffmpeg")
+    next unless ffmpeg
+
+    mp4_tmp = File.tempfile("kino-hw-av1", ".mp4")
+    begin
+      status = Process.run(
+        ffmpeg,
+        [
+          "-y", "-v", "error",
+          "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30:duration=0.2",
+          "-c:v", "libsvtav1", "-pix_fmt", "yuv420p",
+          mp4_tmp.path,
+        ],
+        output: Process::Redirect::Close,
+        error: Process::Redirect::Close,
+      )
+      next unless status.success?
+
+      mp4_bytes = File.read(mp4_tmp.path).to_slice
+      av1c = extract_mp4_box(mp4_bytes, "av1C") || raise "missing av1C box"
+      samples = extract_mp4_samples(mp4_bytes)
+      samples.size.should be >= 4
+
+      frames = [] of Kino::Video::Frame
+      dec = Kino::HW::VideoDecoder.new("av01", av1c, width: 160, height: 120)
+      begin
+        samples.each_with_index do |sample, idx|
+          if frame = dec.decode_sample(sample, pts: idx / 30.0, duration: 1.0 / 30.0, index: idx, keyframe: idx == 0)
+            frames << frame
+          end
+        end
+      ensure
+        dec.close
+      end
+
+      frames.size.should be >= 4
+      frames.first.width.should eq(160)
+      frames.first.height.should eq(120)
+      frames.first.pixel_format.should eq(Kino::Video::PixelFormat::NV12)
+      rgba = frames.first.to_rgba
+      rgba.any? { |byte| byte != 0_u8 && byte != 255_u8 }.should be_true
+    ensure
+      mp4_tmp.delete
+    end
+  end
+end
+
+private def mp4_child_offset(btype : String) : Int32?
+  case btype
+  when "moov", "trak", "mdia", "minf", "stbl" then 8
+  when "stsd"                                 then 16
+  when "vp09", "av01"                         then 8 + 78
+  else                                             nil
+  end
+end
+
+private def extract_mp4_box(data : Bytes, target : String, start_pos : Int32 = 0, end_pos : Int32 = data.size) : Bytes?
+  be = IO::ByteFormat::BigEndian
+  pos = start_pos
+  while pos + 8 <= end_pos
+    size = be.decode(UInt32, data[pos, 4]).to_i32
+    size = end_pos - pos if size == 0
+    break if size < 8 || pos + size > end_pos
+    btype = String.new(data[pos + 4, 4])
+    return data[pos + 8, size - 8] if btype == target
+
+    if child_off = mp4_child_offset(btype)
+      found = extract_mp4_box(data, target, pos + child_off, pos + size)
+      return found if found
+    end
+    pos += size
+  end
+  nil
+end
+
+private def extract_mp4_samples(data : Bytes) : Array(Bytes)
+  be = IO::ByteFormat::BigEndian
+  stsz = extract_mp4_box(data, "stsz")
+  stco = extract_mp4_box(data, "stco")
+  return [] of Bytes unless stsz && stco && stsz.size >= 12 && stco.size >= 8
+
+  sample_size = be.decode(UInt32, stsz[4, 4]).to_i32
+  sample_count = be.decode(UInt32, stsz[8, 4]).to_i32
+  chunk_offset = be.decode(UInt32, stco[8, 4]).to_i32
+
+  samples = [] of Bytes
+  offset = chunk_offset
+  sample_count.times do |i|
+    sz = sample_size > 0 ? sample_size : be.decode(UInt32, stsz[12 + i * 4, 4]).to_i32
+    break if offset + sz > data.size
+    samples << data[offset, sz]
+    offset += sz
+  end
+  samples
 end
