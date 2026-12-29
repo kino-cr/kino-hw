@@ -64,7 +64,7 @@
       )
 
       alias MFStartupFn = (UInt32, UInt32) -> Int32
-      alias MFShutdownFn = () -> Int32
+      alias MFShutdownFn = -> Int32
       alias MFTEnumExFn = (GUID, UInt32, MFTRegisterTypeInfo*, MFTRegisterTypeInfo*, Void***, UInt32*) -> Int32
       alias CoTaskMemFreeFn = (Void*) -> Void
       alias COMReleaseFn = (Void*) -> UInt32
@@ -101,7 +101,6 @@
         when "hvc1", "hev1" then "hvc1"
         when "vp09", "vp9"  then "vp09"
         when "av01", "av1"  then "av01"
-        else                     nil
         end
       end
 

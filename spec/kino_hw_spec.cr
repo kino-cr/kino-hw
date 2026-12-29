@@ -337,7 +337,6 @@ private def mp4_child_offset(btype : String) : Int32?
   when "moov", "trak", "mdia", "minf", "stbl" then 8
   when "stsd"                                 then 16
   when "vp09", "av01"                         then 8 + 78
-  else                                             nil
   end
 end
 
