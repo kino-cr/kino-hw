@@ -1,17 +1,11 @@
-{% unless flag?(:darwin) %}
+{% if !flag?(:darwin) && !flag?(:linux) && !flag?(:win32) %}
   module Kino::HW
     def self.available? : Bool
       false
     end
 
     def self.backend_name : String
-      {% if flag?(:linux) %}
-        "Software (VA-API unavailable)"
-      {% elsif flag?(:win32) %}
-        "Software (MediaFoundation unavailable)"
-      {% else %}
-        "Software"
-      {% end %}
+      "Software"
     end
 
     def self.decode_supported?(codec : String) : Bool
@@ -26,8 +20,9 @@
       getter codec : String
       getter nal_length_size : Int32 = 4
       getter? closed : Bool = false
+      property? zero_copy : Bool = false
 
-      def initialize(@codec : String, codec_config : Bytes)
+      def initialize(@codec : String, codec_config : Bytes = Bytes.empty, *, width : Int32 = 0, height : Int32 = 0)
         raise Error.new("Hardware video decoding is not available on this platform (#{Kino::HW.backend_name})")
       end
 
@@ -50,6 +45,7 @@
       getter bitrate : Int32
       getter codec : String
       getter avcc_config : Bytes = Bytes.empty
+      getter hvcc_config : Bytes = Bytes.empty
       getter? closed : Bool = false
 
       def initialize(@width : Int32, @height : Int32, *, @fps : Int32 = 30, @bitrate : Int32 = 2_000_000, @codec : String = "avc1")

@@ -1,0 +1,658 @@
+{% if flag?(:linux) %}
+  module Kino::HW
+    # Runtime-loaded Linux VA-API backend using `dlopen("libva.so.2")` and
+    # `dlopen("libva-drm.so.2")`. Compiling on Linux never requires `libva-dev`
+    # or `-lva` at link time; if libva or a DRM render node is unavailable at
+    # runtime, probing cleanly reports `available? == false`.
+    module VAAPI
+      @[Link("dl")]
+      lib LibDL
+        RTLD_LAZY  = 0x0001
+        RTLD_LOCAL = 0x0000
+
+        struct VAConfigAttrib
+          type : Int32
+          value : UInt32
+        end
+
+        struct VAImageFormat
+          fourcc : UInt32
+          byte_order : UInt32
+          bits_per_pixel : UInt32
+          depth : UInt32
+          red_mask : UInt32
+          green_mask : UInt32
+          blue_mask : UInt32
+          alpha_mask : UInt32
+          va_reserved : StaticArray(UInt32, 4)
+        end
+
+        struct VAImage
+          image_id : UInt32
+          format : VAImageFormat
+          buf : UInt32
+          width : UInt16
+          height : UInt16
+          data_size : UInt32
+          num_planes : UInt32
+          pitches : StaticArray(UInt32, 3)
+          offsets : StaticArray(UInt32, 3)
+          num_palette_entries : Int32
+          entry_bytes : Int32
+          component_order : StaticArray(Int8, 4)
+          va_reserved : StaticArray(UInt32, 4)
+        end
+
+        fun dlopen(filename : LibC::Char*, flags : Int32) : Void*
+        fun dlsym(handle : Void*, symbol : LibC::Char*) : Void*
+        fun dlclose(handle : Void*) : Int32
+      end
+
+      alias VAConfigAttrib = LibDL::VAConfigAttrib
+      alias VAImageFormat = LibDL::VAImageFormat
+      alias VAImage = LibDL::VAImage
+
+      VA_STATUS_SUCCESS       =          0_i32
+      VA_INVALID_ID           = 0xFFFFFFFF_u32
+      VA_RT_FORMAT_YUV420     = 0x00000001_u32
+      VA_PROGRESSIVE          = 0x00000001_i32
+      VA_CONFIG_ATTRIB_RT_FMT =          0_i32
+
+      # VAProfile constants from <va/va.h>
+      VA_PROFILE_H264_MAIN                 =  6_i32
+      VA_PROFILE_H264_HIGH                 =  7_i32
+      VA_PROFILE_H264_CONSTRAINED_BASELINE = 13_i32
+      VA_PROFILE_HEVC_MAIN                 = 17_i32
+      VA_PROFILE_HEVC_MAIN10               = 18_i32
+      VA_PROFILE_VP9_PROFILE0              = 19_i32
+      VA_PROFILE_VP9_PROFILE2              = 21_i32
+      VA_PROFILE_AV1_PROFILE0              = 32_i32
+      VA_PROFILE_AV1_PROFILE1              = 33_i32
+
+      # VAEntrypoint constants from <va/va.h>
+      VA_ENTRYPOINT_VLD          = 1_i32
+      VA_ENTRYPOINT_ENC_SLICE    = 6_i32
+      VA_ENTRYPOINT_ENC_SLICE_LP = 8_i32
+
+      # VABufferType constants from <va/va.h>
+      VA_SLICE_DATA_BUFFER_TYPE =  4_i32
+      VA_ENC_CODED_BUFFER_TYPE  = 21_i32
+
+      alias VAGetDisplayDRMFn = (Int32) -> Void*
+      alias VAInitializeFn = (Void*, Int32*, Int32*) -> Int32
+      alias VATerminateFn = (Void*) -> Int32
+      alias VAMaxNumProfilesFn = (Void*) -> Int32
+      alias VAQueryConfigProfilesFn = (Void*, Int32*, Int32*) -> Int32
+      alias VAMaxNumEntrypointsFn = (Void*) -> Int32
+      alias VAQueryConfigEntrypointsFn = (Void*, Int32, Int32*, Int32*) -> Int32
+      alias VACreateConfigFn = (Void*, Int32, Int32, VAConfigAttrib*, Int32, UInt32*) -> Int32
+      alias VADestroyConfigFn = (Void*, UInt32) -> Int32
+      alias VACreateSurfacesFn = (Void*, UInt32, UInt32, UInt32, UInt32*, UInt32, Void*, UInt32) -> Int32
+      alias VADestroySurfacesFn = (Void*, UInt32*, Int32) -> Int32
+      alias VACreateContextFn = (Void*, UInt32, Int32, Int32, Int32, UInt32*, Int32, UInt32*) -> Int32
+      alias VADestroyContextFn = (Void*, UInt32) -> Int32
+      alias VACreateBufferFn = (Void*, UInt32, Int32, UInt32, UInt32, Void*, UInt32*) -> Int32
+      alias VADestroyBufferFn = (Void*, UInt32) -> Int32
+      alias VABeginPictureFn = (Void*, UInt32, UInt32) -> Int32
+      alias VARenderPictureFn = (Void*, UInt32, UInt32*, Int32) -> Int32
+      alias VAEndPictureFn = (Void*, UInt32) -> Int32
+      alias VASyncSurfaceFn = (Void*, UInt32) -> Int32
+      alias VADeriveImageFn = (Void*, UInt32, VAImage*) -> Int32
+      alias VADestroyImageFn = (Void*, UInt32) -> Int32
+      alias VAMapBufferFn = (Void*, UInt32, Void**) -> Int32
+      alias VAUnmapBufferFn = (Void*, UInt32) -> Int32
+
+      struct Symbols
+        getter va_get_display_drm : VAGetDisplayDRMFn
+        getter va_initialize : VAInitializeFn
+        getter va_terminate : VATerminateFn
+        getter va_max_num_profiles : VAMaxNumProfilesFn
+        getter va_query_config_profiles : VAQueryConfigProfilesFn
+        getter va_max_num_entrypoints : VAMaxNumEntrypointsFn
+        getter va_query_config_entrypoints : VAQueryConfigEntrypointsFn
+        getter va_create_config : VACreateConfigFn
+        getter va_destroy_config : VADestroyConfigFn
+        getter va_create_surfaces : VACreateSurfacesFn
+        getter va_destroy_surfaces : VADestroySurfacesFn
+        getter va_create_context : VACreateContextFn
+        getter va_destroy_context : VADestroyContextFn
+        getter va_create_buffer : VACreateBufferFn
+        getter va_destroy_buffer : VADestroyBufferFn
+        getter va_begin_picture : VABeginPictureFn
+        getter va_render_picture : VARenderPictureFn
+        getter va_end_picture : VAEndPictureFn
+        getter va_sync_surface : VASyncSurfaceFn
+        getter va_derive_image : VADeriveImageFn
+        getter va_destroy_image : VADestroyImageFn
+        getter va_map_buffer : VAMapBufferFn
+        getter va_unmap_buffer : VAUnmapBufferFn
+
+        def initialize(
+          @va_get_display_drm,
+          @va_initialize,
+          @va_terminate,
+          @va_max_num_profiles,
+          @va_query_config_profiles,
+          @va_max_num_entrypoints,
+          @va_query_config_entrypoints,
+          @va_create_config,
+          @va_destroy_config,
+          @va_create_surfaces,
+          @va_destroy_surfaces,
+          @va_create_context,
+          @va_destroy_context,
+          @va_create_buffer,
+          @va_destroy_buffer,
+          @va_begin_picture,
+          @va_render_picture,
+          @va_end_picture,
+          @va_sync_surface,
+          @va_derive_image,
+          @va_destroy_image,
+          @va_map_buffer,
+          @va_unmap_buffer,
+        )
+        end
+      end
+
+      struct ProbeResult
+        getter? available : Bool
+        getter device_path : String?
+        getter major_version : Int32
+        getter minor_version : Int32
+        getter decode_codecs : Set(String)
+        getter encode_codecs : Set(String)
+        getter decode_profiles : Hash(String, Int32)
+        getter encode_profiles : Hash(String, {Int32, Int32})
+        getter symbols : Symbols?
+
+        def initialize(
+          @available : Bool,
+          @device_path : String? = nil,
+          @major_version : Int32 = 0,
+          @minor_version : Int32 = 0,
+          @decode_codecs : Set(String) = Set(String).new,
+          @encode_codecs : Set(String) = Set(String).new,
+          @decode_profiles : Hash(String, Int32) = Hash(String, Int32).new,
+          @encode_profiles : Hash(String, {Int32, Int32}) = Hash(String, {Int32, Int32}).new,
+          @symbols : Symbols? = nil,
+        )
+        end
+      end
+
+      @@probe_result : ProbeResult? = nil
+      @@libva_handle : Void* = Pointer(Void).null
+      @@libva_drm_handle : Void* = Pointer(Void).null
+
+      def self.probe : ProbeResult
+        if cached = @@probe_result
+          return cached
+        end
+        result = run_probe
+        @@probe_result = result
+        result
+      end
+
+      def self.normalize_codec(codec : String) : String?
+        case codec
+        when "avc1", "avc3" then "avc1"
+        when "hvc1", "hev1" then "hvc1"
+        when "vp09", "vp9"  then "vp09"
+        when "av01", "av1"  then "av01"
+        else                     nil
+        end
+      end
+
+      private def self.codec_for_profile(profile : Int32) : String?
+        case profile
+        when VA_PROFILE_H264_CONSTRAINED_BASELINE, VA_PROFILE_H264_MAIN, VA_PROFILE_H264_HIGH
+          "avc1"
+        when VA_PROFILE_HEVC_MAIN, VA_PROFILE_HEVC_MAIN10
+          "hvc1"
+        when VA_PROFILE_VP9_PROFILE0, VA_PROFILE_VP9_PROFILE2
+          "vp09"
+        when VA_PROFILE_AV1_PROFILE0, VA_PROFILE_AV1_PROFILE1
+          "av01"
+        else
+          nil
+        end
+      end
+
+      private def self.load_symbols : Symbols?
+        flags = LibDL::RTLD_LAZY | LibDL::RTLD_LOCAL
+        va_h = LibDL.dlopen("libva.so.2", flags)
+        return if va_h.null?
+        drm_h = LibDL.dlopen("libva-drm.so.2", flags)
+        if drm_h.null?
+          LibDL.dlclose(va_h)
+          return
+        end
+
+        get_drm = resolve(drm_h, "vaGetDisplayDRM", VAGetDisplayDRMFn)
+        init = resolve(va_h, "vaInitialize", VAInitializeFn)
+        term = resolve(va_h, "vaTerminate", VATerminateFn)
+        max_p = resolve(va_h, "vaMaxNumProfiles", VAMaxNumProfilesFn)
+        qry_p = resolve(va_h, "vaQueryConfigProfiles", VAQueryConfigProfilesFn)
+        max_e = resolve(va_h, "vaMaxNumEntrypoints", VAMaxNumEntrypointsFn)
+        qry_e = resolve(va_h, "vaQueryConfigEntrypoints", VAQueryConfigEntrypointsFn)
+        c_cfg = resolve(va_h, "vaCreateConfig", VACreateConfigFn)
+        d_cfg = resolve(va_h, "vaDestroyConfig", VADestroyConfigFn)
+        c_srf = resolve(va_h, "vaCreateSurfaces", VACreateSurfacesFn)
+        d_srf = resolve(va_h, "vaDestroySurfaces", VADestroySurfacesFn)
+        c_ctx = resolve(va_h, "vaCreateContext", VACreateContextFn)
+        d_ctx = resolve(va_h, "vaDestroyContext", VADestroyContextFn)
+        c_buf = resolve(va_h, "vaCreateBuffer", VACreateBufferFn)
+        d_buf = resolve(va_h, "vaDestroyBuffer", VADestroyBufferFn)
+        b_pic = resolve(va_h, "vaBeginPicture", VABeginPictureFn)
+        r_pic = resolve(va_h, "vaRenderPicture", VARenderPictureFn)
+        e_pic = resolve(va_h, "vaEndPicture", VAEndPictureFn)
+        sync = resolve(va_h, "vaSyncSurface", VASyncSurfaceFn)
+        d_img = resolve(va_h, "vaDeriveImage", VADeriveImageFn)
+        x_img = resolve(va_h, "vaDestroyImage", VADestroyImageFn)
+        map_b = resolve(va_h, "vaMapBuffer", VAMapBufferFn)
+        unm_b = resolve(va_h, "vaUnmapBuffer", VAUnmapBufferFn)
+
+        unless get_drm && init && term && max_p && qry_p && max_e && qry_e &&
+               c_cfg && d_cfg && c_srf && d_srf && c_ctx && d_ctx &&
+               c_buf && d_buf && b_pic && r_pic && e_pic && sync &&
+               d_img && x_img && map_b && unm_b
+          LibDL.dlclose(drm_h)
+          LibDL.dlclose(va_h)
+          return
+        end
+
+        @@libva_handle = va_h
+        @@libva_drm_handle = drm_h
+        Symbols.new(
+          get_drm, init, term, max_p, qry_p, max_e, qry_e,
+          c_cfg, d_cfg, c_srf, d_srf, c_ctx, d_ctx,
+          c_buf, d_buf, b_pic, r_pic, e_pic, sync,
+          d_img, x_img, map_b, unm_b,
+        )
+      end
+
+      private def self.resolve(handle : Void*, name : String, proc_type : T.class) : T? forall T
+        ptr = LibDL.dlsym(handle, name)
+        return if ptr.null?
+        T.new(ptr, Pointer(Void).null)
+      end
+
+      private def self.run_probe : ProbeResult
+        syms = load_symbols
+        return ProbeResult.new(false) unless syms
+
+        (128..135).each do |node_idx|
+          path = "/dev/dri/renderD#{node_idx}"
+          fd = LibC.open(path, LibC::O_RDWR | LibC::O_CLOEXEC)
+          next if fd < 0
+
+          dpy = syms.va_get_display_drm.call(fd)
+          if dpy.null?
+            LibC.close(fd)
+            next
+          end
+
+          major = 0_i32
+          minor = 0_i32
+          if syms.va_initialize.call(dpy, pointerof(major), pointerof(minor)) != VA_STATUS_SUCCESS
+            LibC.close(fd)
+            next
+          end
+
+          begin
+            decode_codecs = Set(String).new
+            encode_codecs = Set(String).new
+            decode_profiles = Hash(String, Int32).new
+            encode_profiles = Hash(String, {Int32, Int32}).new
+
+            max_profiles = syms.va_max_num_profiles.call(dpy)
+            max_entrypoints = syms.va_max_num_entrypoints.call(dpy)
+            if max_profiles > 0 && max_entrypoints > 0
+              profiles = Slice(Int32).new(max_profiles, 0_i32)
+              num_profiles = 0_i32
+              if syms.va_query_config_profiles.call(dpy, profiles.to_unsafe, pointerof(num_profiles)) == VA_STATUS_SUCCESS
+                entrypoints = Slice(Int32).new(max_entrypoints, 0_i32)
+                num_profiles.times do |i|
+                  profile = profiles[i]
+                  codec = codec_for_profile(profile)
+                  next unless codec
+
+                  num_ep = 0_i32
+                  next unless syms.va_query_config_entrypoints.call(dpy, profile, entrypoints.to_unsafe, pointerof(num_ep)) == VA_STATUS_SUCCESS
+                  num_ep.times do |j|
+                    ep = entrypoints[j]
+                    if ep == VA_ENTRYPOINT_VLD
+                      decode_codecs.add(codec)
+                      decode_profiles[codec] ||= profile
+                    elsif ep == VA_ENTRYPOINT_ENC_SLICE || ep == VA_ENTRYPOINT_ENC_SLICE_LP
+                      encode_codecs.add(codec)
+                      encode_profiles[codec] ||= {profile, ep}
+                    end
+                  end
+                end
+              end
+            end
+
+            return ProbeResult.new(
+              available: true,
+              device_path: path,
+              major_version: major,
+              minor_version: minor,
+              decode_codecs: decode_codecs,
+              encode_codecs: encode_codecs,
+              decode_profiles: decode_profiles,
+              encode_profiles: encode_profiles,
+              symbols: syms,
+            )
+          ensure
+            syms.va_terminate.call(dpy)
+            LibC.close(fd)
+          end
+        end
+
+        ProbeResult.new(false)
+      end
+    end
+
+    def self.available? : Bool
+      VAAPI.probe.available?
+    end
+
+    def self.backend_name : String
+      probe = VAAPI.probe
+      if probe.available?
+        "VA-API (#{probe.major_version}.#{probe.minor_version})"
+      else
+        "Software (VA-API unavailable)"
+      end
+    end
+
+    def self.decode_supported?(codec : String) : Bool
+      norm = VAAPI.normalize_codec(codec)
+      return false unless norm
+      VAAPI.probe.decode_codecs.includes?(norm)
+    end
+
+    def self.encode_supported?(codec : String) : Bool
+      norm = VAAPI.normalize_codec(codec)
+      return false unless norm
+      VAAPI.probe.encode_codecs.includes?(norm)
+    end
+
+    # Linux VA-API hardware video decoder managing DRM render-node display,
+    # VAConfig, VASurface pool, and VAContext lifecycle. Raises `Kino::HW::Error`
+    # cleanly if VA-API or the requested codec is unavailable so callers can
+    # fall back to software decoding.
+    class VideoDecoder
+      getter codec : String
+      getter nal_length_size : Int32 = 4
+      getter? closed : Bool = false
+      property? zero_copy : Bool = false
+
+      @syms : VAAPI::Symbols
+      @fd : Int32 = -1
+      @display : Void* = Pointer(Void).null
+      @config_id : UInt32 = VAAPI::VA_INVALID_ID
+      @context_id : UInt32 = VAAPI::VA_INVALID_ID
+      @surfaces : Array(UInt32) = [] of UInt32
+      @width : Int32
+      @height : Int32
+
+      def initialize(@codec : String, codec_config : Bytes = Bytes.empty, *, @width : Int32 = 0, @height : Int32 = 0)
+        probe = VAAPI.probe
+        syms = probe.symbols
+        dev_path = probe.device_path
+        unless probe.available? && syms && dev_path
+          raise Error.new("Hardware video decoding is not available on this platform (#{Kino::HW.backend_name})")
+        end
+
+        norm = VAAPI.normalize_codec(@codec)
+        profile = norm ? probe.decode_profiles[norm]? : nil
+        unless profile
+          raise Error.new("VA-API hardware decoding is not supported for codec '#{@codec}'")
+        end
+
+        @syms = syms
+        @fd = LibC.open(dev_path, LibC::O_RDWR | LibC::O_CLOEXEC)
+        raise Error.new("Failed to open VA-API DRM device #{dev_path}") if @fd < 0
+
+        @display = @syms.va_get_display_drm.call(@fd)
+        if @display.null?
+          close
+          raise Error.new("vaGetDisplayDRM failed for #{dev_path}")
+        end
+
+        major = 0_i32
+        minor = 0_i32
+        if @syms.va_initialize.call(@display, pointerof(major), pointerof(minor)) != VAAPI::VA_STATUS_SUCCESS
+          @display = Pointer(Void).null
+          close
+          raise Error.new("vaInitialize failed for #{dev_path}")
+        end
+
+        attrib = VAAPI::VAConfigAttrib.new(type: VAAPI::VA_CONFIG_ATTRIB_RT_FMT, value: VAAPI::VA_RT_FORMAT_YUV420)
+        cfg_id = VAAPI::VA_INVALID_ID
+        rc = @syms.va_create_config.call(@display, profile, VAAPI::VA_ENTRYPOINT_VLD, pointerof(attrib), 1_i32, pointerof(cfg_id))
+        unless rc == VAAPI::VA_STATUS_SUCCESS
+          close
+          raise Error.new("vaCreateConfig failed for codec '#{@codec}' (#{rc})")
+        end
+        @config_id = cfg_id
+
+        allocate_surfaces!(@width, @height) if @width > 0 && @height > 0
+      end
+
+      def decode_sample(sample : Bytes, *, pts : Float64 = 0.0, duration : Float64 = 0.0,
+                        index : Int32 = 0, keyframe : Bool = false) : Kino::Video::Frame?
+        raise Error.new("VideoDecoder is closed") if @closed
+        return if sample.empty?
+
+        # Full bitstream-to-VA-API picture parameter/slice submission requires
+        # codec-specific parsed headers (VAPictureParameterBuffer* / VASliceParameterBuffer*).
+        # Raise a clean Error so callers (e.g. kino-h264) fall back to software cleanly.
+        raise Error.new("VA-API slice parameter submission for '#{@codec}' requires parsed codec headers; falling back to software")
+      end
+
+      def close : Nil
+        return if @closed
+        @closed = true
+        unless @display.null?
+          if @context_id != VAAPI::VA_INVALID_ID
+            @syms.va_destroy_context.call(@display, @context_id)
+            @context_id = VAAPI::VA_INVALID_ID
+          end
+          unless @surfaces.empty?
+            @syms.va_destroy_surfaces.call(@display, @surfaces.to_unsafe, @surfaces.size)
+            @surfaces.clear
+          end
+          if @config_id != VAAPI::VA_INVALID_ID
+            @syms.va_destroy_config.call(@display, @config_id)
+            @config_id = VAAPI::VA_INVALID_ID
+          end
+          @syms.va_terminate.call(@display)
+          @display = Pointer(Void).null
+        end
+        if @fd >= 0
+          LibC.close(@fd)
+          @fd = -1
+        end
+      end
+
+      def finalize
+        close
+      end
+
+      private def allocate_surfaces!(w : Int32, h : Int32) : Nil
+        surfs = Slice(UInt32).new(4, VAAPI::VA_INVALID_ID)
+        rc = @syms.va_create_surfaces.call(
+          @display,
+          VAAPI::VA_RT_FORMAT_YUV420,
+          w.to_u32,
+          h.to_u32,
+          surfs.to_unsafe,
+          surfs.size.to_u32,
+          Pointer(Void).null,
+          0_u32,
+        )
+        unless rc == VAAPI::VA_STATUS_SUCCESS
+          close
+          raise Error.new("vaCreateSurfaces failed (#{rc})")
+        end
+        @surfaces = surfs.to_a
+
+        ctx_id = VAAPI::VA_INVALID_ID
+        rc = @syms.va_create_context.call(
+          @display,
+          @config_id,
+          w,
+          h,
+          VAAPI::VA_PROGRESSIVE,
+          @surfaces.to_unsafe,
+          @surfaces.size,
+          pointerof(ctx_id),
+        )
+        unless rc == VAAPI::VA_STATUS_SUCCESS
+          close
+          raise Error.new("vaCreateContext failed (#{rc})")
+        end
+        @context_id = ctx_id
+      end
+    end
+
+    # Linux VA-API hardware video encoder managing DRM render-node display,
+    # VAConfig, VASurface pool, and VAContext lifecycle. Raises `Kino::HW::Error`
+    # cleanly if VA-API encoding is unavailable.
+    class VideoEncoder
+      record EncodedSample, data : Bytes, keyframe : Bool
+
+      getter width : Int32
+      getter height : Int32
+      getter fps : Int32
+      getter bitrate : Int32
+      getter codec : String
+      getter avcc_config : Bytes = Bytes.empty
+      getter hvcc_config : Bytes = Bytes.empty
+      getter? closed : Bool = false
+
+      @syms : VAAPI::Symbols
+      @fd : Int32 = -1
+      @display : Void* = Pointer(Void).null
+      @config_id : UInt32 = VAAPI::VA_INVALID_ID
+      @context_id : UInt32 = VAAPI::VA_INVALID_ID
+      @surfaces : Array(UInt32) = [] of UInt32
+
+      def initialize(@width : Int32, @height : Int32, *, @fps : Int32 = 30, @bitrate : Int32 = 2_000_000, @codec : String = "avc1")
+        raise ArgumentError.new("Video dimensions must be positive") unless @width > 0 && @height > 0
+
+        probe = VAAPI.probe
+        syms = probe.symbols
+        dev_path = probe.device_path
+        unless probe.available? && syms && dev_path
+          raise Error.new("Hardware video encoding is not available on this platform (#{Kino::HW.backend_name})")
+        end
+
+        norm = VAAPI.normalize_codec(@codec)
+        profile_ep = norm ? probe.encode_profiles[norm]? : nil
+        unless profile_ep
+          raise Error.new("VA-API hardware encoding is not supported for codec '#{@codec}'")
+        end
+        profile, entrypoint = profile_ep
+
+        @syms = syms
+        @fd = LibC.open(dev_path, LibC::O_RDWR | LibC::O_CLOEXEC)
+        raise Error.new("Failed to open VA-API DRM device #{dev_path}") if @fd < 0
+
+        @display = @syms.va_get_display_drm.call(@fd)
+        if @display.null?
+          close
+          raise Error.new("vaGetDisplayDRM failed for #{dev_path}")
+        end
+
+        major = 0_i32
+        minor = 0_i32
+        if @syms.va_initialize.call(@display, pointerof(major), pointerof(minor)) != VAAPI::VA_STATUS_SUCCESS
+          @display = Pointer(Void).null
+          close
+          raise Error.new("vaInitialize failed for #{dev_path}")
+        end
+
+        attrib = VAAPI::VAConfigAttrib.new(type: VAAPI::VA_CONFIG_ATTRIB_RT_FMT, value: VAAPI::VA_RT_FORMAT_YUV420)
+        cfg_id = VAAPI::VA_INVALID_ID
+        rc = @syms.va_create_config.call(@display, profile, entrypoint, pointerof(attrib), 1_i32, pointerof(cfg_id))
+        unless rc == VAAPI::VA_STATUS_SUCCESS
+          close
+          raise Error.new("vaCreateConfig failed for encoder codec '#{@codec}' (#{rc})")
+        end
+        @config_id = cfg_id
+
+        surfs = Slice(UInt32).new(2, VAAPI::VA_INVALID_ID)
+        rc = @syms.va_create_surfaces.call(
+          @display,
+          VAAPI::VA_RT_FORMAT_YUV420,
+          @width.to_u32,
+          @height.to_u32,
+          surfs.to_unsafe,
+          surfs.size.to_u32,
+          Pointer(Void).null,
+          0_u32,
+        )
+        unless rc == VAAPI::VA_STATUS_SUCCESS
+          close
+          raise Error.new("vaCreateSurfaces failed (#{rc})")
+        end
+        @surfaces = surfs.to_a
+
+        ctx_id = VAAPI::VA_INVALID_ID
+        rc = @syms.va_create_context.call(
+          @display,
+          @config_id,
+          @width,
+          @height,
+          VAAPI::VA_PROGRESSIVE,
+          @surfaces.to_unsafe,
+          @surfaces.size,
+          pointerof(ctx_id),
+        )
+        unless rc == VAAPI::VA_STATUS_SUCCESS
+          close
+          raise Error.new("vaCreateContext failed (#{rc})")
+        end
+        @context_id = ctx_id
+      end
+
+      def encode_frame(frame : Kino::Video::Frame) : Array(EncodedSample)
+        raise Error.new("VideoEncoder is closed") if @closed
+        raise Error.new("VA-API hardware encoding submission for '#{@codec}' is not yet implemented; falling back to software")
+      end
+
+      def close : Nil
+        return if @closed
+        @closed = true
+        unless @display.null?
+          if @context_id != VAAPI::VA_INVALID_ID
+            @syms.va_destroy_context.call(@display, @context_id)
+            @context_id = VAAPI::VA_INVALID_ID
+          end
+          unless @surfaces.empty?
+            @syms.va_destroy_surfaces.call(@display, @surfaces.to_unsafe, @surfaces.size)
+            @surfaces.clear
+          end
+          if @config_id != VAAPI::VA_INVALID_ID
+            @syms.va_destroy_config.call(@display, @config_id)
+            @config_id = VAAPI::VA_INVALID_ID
+          end
+          @syms.va_terminate.call(@display)
+          @display = Pointer(Void).null
+        end
+        if @fd >= 0
+          LibC.close(@fd)
+          @fd = -1
+        end
+      end
+
+      def finalize
+        close
+      end
+    end
+  end
+{% end %}

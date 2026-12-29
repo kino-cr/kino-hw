@@ -23,6 +23,40 @@ module Kino::Video
     Full
   end
 
+  # GC-managed handle to a platform hardware video surface (on macOS/iOS, a
+  # retained `CVPixelBufferRef` backed by an `IOSurfaceRef` for zero-copy
+  # GPU binding without CPU plane copies).
+  class NativeSurface
+    getter handle : Pointer(Void)
+    getter io_surface : Pointer(Void)
+    getter width : Int32
+    getter height : Int32
+    @releaser : (Pointer(Void) -> Nil)?
+
+    def initialize(
+      @handle : Pointer(Void),
+      @io_surface : Pointer(Void),
+      @width : Int32,
+      @height : Int32,
+      &releaser : Pointer(Void) -> Nil
+    )
+      @releaser = releaser
+    end
+
+    def release : Nil
+      h = @handle
+      return if h.null?
+      @handle = Pointer(Void).null
+      @io_surface = Pointer(Void).null
+      @releaser.try(&.call(h))
+      @releaser = nil
+    end
+
+    def finalize
+      release
+    end
+  end
+
   # One decoded raw video frame carrying planar YUV (`NV12` / `I420`) or `RGBA8`
   # pixel planes, per-plane row strides, color metadata, and presentation timing.
   struct Frame
@@ -37,6 +71,7 @@ module Kino::Video
     getter color_range : ColorRange
     getter planes : Array(Bytes)
     getter strides : Array(Int32)
+    getter native_surface : NativeSurface? = nil
 
     def initialize(
       @width : Int32,
@@ -51,6 +86,7 @@ module Kino::Video
       @keyframe : Bool = false,
       @color_space : ColorSpace = ColorSpace::BT709,
       @color_range : ColorRange = ColorRange::Limited,
+      @native_surface : NativeSurface? = nil,
     )
     end
 
@@ -87,6 +123,71 @@ module Kino::Video
       dest = Bytes.new(@width * @height * 4)
       to_rgba(dest)
       dest
+    end
+
+    # Alpha-blends a top-down `RGBA8` *overlay* of dimensions *overlay_w* × *overlay_h*
+    # onto this frame at pixel coordinates (*x*, *y*) using Porter-Duff source-over
+    # blending, returning a new `RGBA8` `Frame` that preserves timing and metadata.
+    # Regions of the overlay that fall outside the frame bounds are clipped cleanly.
+    def composite_rgba(overlay : Bytes, x : Int32, y : Int32, overlay_w : Int32, overlay_h : Int32) : Frame
+      dest = to_rgba
+      blend_rgba_overlay(dest, overlay, x, y, overlay_w, overlay_h) if overlay_w > 0 && overlay_h > 0
+
+      Frame.new(
+        @width,
+        @height,
+        PixelFormat::RGBA8,
+        [dest],
+        [@width * 4],
+        pts: @pts,
+        duration: @duration,
+        index: @index,
+        keyframe: @keyframe,
+        color_space: @color_space,
+        color_range: @color_range,
+      )
+    end
+
+    private def blend_rgba_overlay(dest : Bytes, overlay : Bytes, x : Int32, y : Int32, overlay_w : Int32, overlay_h : Int32) : Nil
+      expected = overlay_w * overlay_h * 4
+      if overlay.size < expected
+        raise ArgumentError.new("Overlay RGBA buffer too small (#{overlay.size} < #{expected})")
+      end
+
+      src_x0 = x < 0 ? -x : 0
+      src_y0 = y < 0 ? -y : 0
+      dst_x0 = x < 0 ? 0 : x
+      dst_y0 = y < 0 ? 0 : y
+      copy_w = Math.min(overlay_w - src_x0, @width - dst_x0)
+      copy_h = Math.min(overlay_h - src_y0, @height - dst_y0)
+      return unless copy_w > 0 && copy_h > 0
+
+      copy_h.times do |row|
+        src_row = (src_y0 + row) * overlay_w * 4
+        dst_row = (dst_y0 + row) * @width * 4
+        copy_w.times do |col|
+          blend_rgba_pixel(dest, overlay, src_row + (src_x0 + col) * 4, dst_row + (dst_x0 + col) * 4)
+        end
+      end
+    end
+
+    private def blend_rgba_pixel(dest : Bytes, overlay : Bytes, src_i : Int32, dst_i : Int32) : Nil
+      sa = overlay[src_i + 3].to_i32
+      return if sa == 0
+
+      if sa == 255
+        dest[dst_i] = overlay[src_i]
+        dest[dst_i + 1] = overlay[src_i + 1]
+        dest[dst_i + 2] = overlay[src_i + 2]
+        dest[dst_i + 3] = 255_u8
+      else
+        inv_a = 255 - sa
+        dest[dst_i] = ((overlay[src_i].to_i32 * sa + dest[dst_i].to_i32 * inv_a + 127) // 255).to_u8
+        dest[dst_i + 1] = ((overlay[src_i + 1].to_i32 * sa + dest[dst_i + 1].to_i32 * inv_a + 127) // 255).to_u8
+        dest[dst_i + 2] = ((overlay[src_i + 2].to_i32 * sa + dest[dst_i + 2].to_i32 * inv_a + 127) // 255).to_u8
+        out_a = sa + ((dest[dst_i + 3].to_i32 * inv_a + 127) // 255)
+        dest[dst_i + 3] = clamp_u8(out_a)
+      end
     end
 
     # Converts this frame into tightly packed `NV12` planes (`y_dest`: `w*h`, `uv_dest`: `w*(h/2)`).
@@ -205,21 +306,53 @@ module Kino::Video
       y_stride = @strides[0]
       uv_stride = @strides[1]
       y_off, y_scale, cr_r, cb_g, cr_g, cb_b = yuv_matrix
+      w = @width
+      h = @height
+      y_ptr = y_plane.to_unsafe
+      uv_ptr = uv_plane.to_unsafe
+      dst_ptr = dest.to_unsafe
+      w_even = w & ~1
 
-      @height.times do |row|
-        y_row = row * y_stride
-        uv_row = (row >> 1) * uv_stride
-        dst_row = row * @width * 4
-        @width.times do |col|
-          yv = (y_plane[y_row + col].to_i32 - y_off) * y_scale
-          uv_idx = uv_row + (col & ~1)
-          cb = uv_plane[uv_idx].to_i32 - 128
-          cr = uv_plane[uv_idx + 1].to_i32 - 128
-          dst = dst_row + col * 4
-          dest[dst] = clamp_u8((yv + cr_r * cr + 128) >> 8)
-          dest[dst + 1] = clamp_u8((yv - cb_g * cb - cr_g * cr + 128) >> 8)
-          dest[dst + 2] = clamp_u8((yv + cb_b * cb + 128) >> 8)
-          dest[dst + 3] = 255_u8
+      h.times do |row|
+        y_row = y_ptr + row * y_stride
+        uv_row = uv_ptr + (row >> 1) * uv_stride
+        dst_row = dst_ptr + row * w * 4
+
+        col = 0
+        while col < w_even
+          cb = uv_row[col].to_i32 - 128
+          cr = uv_row[col + 1].to_i32 - 128
+          r_add = cr_r * cr + 128
+          g_sub = cb_g * cb + cr_g * cr - 128
+          b_add = cb_b * cb + 128
+
+          # Pixel 0
+          yv0 = (y_row[col].to_i32 - y_off) * y_scale
+          d0 = dst_row + col * 4
+          d0[0] = clamp_u8((yv0 + r_add) >> 8)
+          d0[1] = clamp_u8((yv0 - g_sub) >> 8)
+          d0[2] = clamp_u8((yv0 + b_add) >> 8)
+          d0[3] = 255_u8
+
+          # Pixel 1 (shares cb/cr with Pixel 0)
+          yv1 = (y_row[col + 1].to_i32 - y_off) * y_scale
+          d0[4] = clamp_u8((yv1 + r_add) >> 8)
+          d0[5] = clamp_u8((yv1 - g_sub) >> 8)
+          d0[6] = clamp_u8((yv1 + b_add) >> 8)
+          d0[7] = 255_u8
+
+          col += 2
+        end
+
+        if col < w
+          cb = uv_row[col].to_i32 - 128
+          cr = uv_row[col + 1].to_i32 - 128
+          yv = (y_row[col].to_i32 - y_off) * y_scale
+          d = dst_row + col * 4
+          d[0] = clamp_u8((yv + cr_r * cr + 128) >> 8)
+          d[1] = clamp_u8((yv - cb_g * cb - cr_g * cr + 128) >> 8)
+          d[2] = clamp_u8((yv + cb_b * cb + 128) >> 8)
+          d[3] = 255_u8
         end
       end
     end
@@ -232,21 +365,55 @@ module Kino::Video
       u_stride = @strides[1]
       v_stride = @strides[2]
       y_off, y_scale, cr_r, cb_g, cr_g, cb_b = yuv_matrix
+      w = @width
+      h = @height
+      y_ptr = y_plane.to_unsafe
+      u_ptr = u_plane.to_unsafe
+      v_ptr = v_plane.to_unsafe
+      dst_ptr = dest.to_unsafe
+      w_even = w & ~1
 
-      @height.times do |row|
-        y_row = row * y_stride
-        u_row = (row >> 1) * u_stride
-        v_row = (row >> 1) * v_stride
-        dst_row = row * @width * 4
-        @width.times do |col|
-          yv = (y_plane[y_row + col].to_i32 - y_off) * y_scale
-          cb = u_plane[u_row + (col >> 1)].to_i32 - 128
-          cr = v_plane[v_row + (col >> 1)].to_i32 - 128
-          dst = dst_row + col * 4
-          dest[dst] = clamp_u8((yv + cr_r * cr + 128) >> 8)
-          dest[dst + 1] = clamp_u8((yv - cb_g * cb - cr_g * cr + 128) >> 8)
-          dest[dst + 2] = clamp_u8((yv + cb_b * cb + 128) >> 8)
-          dest[dst + 3] = 255_u8
+      h.times do |row|
+        y_row = y_ptr + row * y_stride
+        u_row = u_ptr + (row >> 1) * u_stride
+        v_row = v_ptr + (row >> 1) * v_stride
+        dst_row = dst_ptr + row * w * 4
+
+        col = 0
+        while col < w_even
+          c_idx = col >> 1
+          cb = u_row[c_idx].to_i32 - 128
+          cr = v_row[c_idx].to_i32 - 128
+          r_add = cr_r * cr + 128
+          g_sub = cb_g * cb + cr_g * cr - 128
+          b_add = cb_b * cb + 128
+
+          yv0 = (y_row[col].to_i32 - y_off) * y_scale
+          d0 = dst_row + col * 4
+          d0[0] = clamp_u8((yv0 + r_add) >> 8)
+          d0[1] = clamp_u8((yv0 - g_sub) >> 8)
+          d0[2] = clamp_u8((yv0 + b_add) >> 8)
+          d0[3] = 255_u8
+
+          yv1 = (y_row[col + 1].to_i32 - y_off) * y_scale
+          d0[4] = clamp_u8((yv1 + r_add) >> 8)
+          d0[5] = clamp_u8((yv1 - g_sub) >> 8)
+          d0[6] = clamp_u8((yv1 + b_add) >> 8)
+          d0[7] = 255_u8
+
+          col += 2
+        end
+
+        if col < w
+          c_idx = col >> 1
+          cb = u_row[c_idx].to_i32 - 128
+          cr = v_row[c_idx].to_i32 - 128
+          yv = (y_row[col].to_i32 - y_off) * y_scale
+          d = dst_row + col * 4
+          d[0] = clamp_u8((yv + cr_r * cr + 128) >> 8)
+          d[1] = clamp_u8((yv - cb_g * cb - cr_g * cr + 128) >> 8)
+          d[2] = clamp_u8((yv + cb_b * cb + 128) >> 8)
+          d[3] = 255_u8
         end
       end
     end

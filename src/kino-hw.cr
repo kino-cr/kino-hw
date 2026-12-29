@@ -1,5 +1,7 @@
 require "./kino-hw/frame"
 require "./kino-hw/videotoolbox"
+require "./kino-hw/vaapi"
+require "./kino-hw/media_foundation"
 require "./kino-hw/fallback"
 require "./kino-hw/annex_b"
 
