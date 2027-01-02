@@ -1,4 +1,7 @@
 {% if flag?(:linux) %}
+  require "./vaapi/h264"
+  require "./vaapi/vp9"
+
   module Kino::HW
     # Runtime-loaded Linux VA-API backend using `dlopen("libva.so.2")` and
     # `dlopen("libva-drm.so.2")`. Compiling on Linux never requires `libva-dev`
@@ -57,6 +60,8 @@
       VA_RT_FORMAT_YUV420     = 0x00000001_u32
       VA_PROGRESSIVE          = 0x00000001_i32
       VA_CONFIG_ATTRIB_RT_FMT =          0_i32
+      VA_FOURCC_NV12          = 0x3231564E_u32
+      VA_SLICE_DATA_FLAG_ALL  =       0x00_u32
 
       # VAProfile constants from <va/va.h>
       VA_PROFILE_H264_MAIN                 =  6_i32
@@ -75,8 +80,11 @@
       VA_ENTRYPOINT_ENC_SLICE_LP = 8_i32
 
       # VABufferType constants from <va/va.h>
-      VA_SLICE_DATA_BUFFER_TYPE =  4_i32
-      VA_ENC_CODED_BUFFER_TYPE  = 21_i32
+      VA_PICTURE_PARAMETER_BUFFER_TYPE =  0_i32
+      VA_IQ_MATRIX_BUFFER_TYPE         =  1_i32
+      VA_SLICE_PARAMETER_BUFFER_TYPE   =  4_i32
+      VA_SLICE_DATA_BUFFER_TYPE        =  5_i32
+      VA_ENC_CODED_BUFFER_TYPE         = 21_i32
 
       alias VAGetDisplayDRMFn = (Int32) -> Void*
       alias VAInitializeFn = (Void*, Int32*, Int32*) -> Int32
@@ -98,6 +106,10 @@
       alias VAEndPictureFn = (Void*, UInt32) -> Int32
       alias VASyncSurfaceFn = (Void*, UInt32) -> Int32
       alias VADeriveImageFn = (Void*, UInt32, VAImage*) -> Int32
+      alias VAMaxNumImageFormatsFn = (Void*) -> Int32
+      alias VAQueryImageFormatsFn = (Void*, VAImageFormat*, Int32*) -> Int32
+      alias VACreateImageFn = (Void*, VAImageFormat*, Int32, Int32, VAImage*) -> Int32
+      alias VAGetImageFn = (Void*, UInt32, Int32, Int32, UInt32, UInt32, UInt32) -> Int32
       alias VADestroyImageFn = (Void*, UInt32) -> Int32
       alias VAMapBufferFn = (Void*, UInt32, Void**) -> Int32
       alias VAUnmapBufferFn = (Void*, UInt32) -> Int32
@@ -123,6 +135,10 @@
         getter va_end_picture : VAEndPictureFn
         getter va_sync_surface : VASyncSurfaceFn
         getter va_derive_image : VADeriveImageFn
+        getter va_max_num_image_formats : VAMaxNumImageFormatsFn
+        getter va_query_image_formats : VAQueryImageFormatsFn
+        getter va_create_image : VACreateImageFn
+        getter va_get_image : VAGetImageFn
         getter va_destroy_image : VADestroyImageFn
         getter va_map_buffer : VAMapBufferFn
         getter va_unmap_buffer : VAUnmapBufferFn
@@ -148,6 +164,10 @@
           @va_end_picture,
           @va_sync_surface,
           @va_derive_image,
+          @va_max_num_image_formats,
+          @va_query_image_formats,
+          @va_create_image,
+          @va_get_image,
           @va_destroy_image,
           @va_map_buffer,
           @va_unmap_buffer,
@@ -163,6 +183,7 @@
         getter decode_codecs : Set(String)
         getter encode_codecs : Set(String)
         getter decode_profiles : Hash(String, Int32)
+        getter decode_profile_sets : Hash(String, Set(Int32))
         getter encode_profiles : Hash(String, {Int32, Int32})
         getter symbols : Symbols?
 
@@ -174,6 +195,7 @@
           @decode_codecs : Set(String) = Set(String).new,
           @encode_codecs : Set(String) = Set(String).new,
           @decode_profiles : Hash(String, Int32) = Hash(String, Int32).new,
+          @decode_profile_sets : Hash(String, Set(Int32)) = Hash(String, Set(Int32)).new,
           @encode_profiles : Hash(String, {Int32, Int32}) = Hash(String, {Int32, Int32}).new,
           @symbols : Symbols? = nil,
         )
@@ -218,6 +240,17 @@
         end
       end
 
+      private def self.profile_priority(profile : Int32) : Int32
+        case profile
+        when VA_PROFILE_H264_HIGH                 then 30
+        when VA_PROFILE_H264_MAIN                 then 20
+        when VA_PROFILE_H264_CONSTRAINED_BASELINE then 10
+        when VA_PROFILE_VP9_PROFILE0              then 30
+        when VA_PROFILE_VP9_PROFILE2              then 10
+        else                                           10
+        end
+      end
+
       private def self.load_symbols : Symbols?
         flags = LibDL::RTLD_LAZY | LibDL::RTLD_LOCAL
         va_h = LibDL.dlopen("libva.so.2", flags)
@@ -248,6 +281,10 @@
         e_pic = resolve(va_h, "vaEndPicture", VAEndPictureFn)
         sync = resolve(va_h, "vaSyncSurface", VASyncSurfaceFn)
         d_img = resolve(va_h, "vaDeriveImage", VADeriveImageFn)
+        m_fmt = resolve(va_h, "vaMaxNumImageFormats", VAMaxNumImageFormatsFn)
+        q_fmt = resolve(va_h, "vaQueryImageFormats", VAQueryImageFormatsFn)
+        c_img = resolve(va_h, "vaCreateImage", VACreateImageFn)
+        g_img = resolve(va_h, "vaGetImage", VAGetImageFn)
         x_img = resolve(va_h, "vaDestroyImage", VADestroyImageFn)
         map_b = resolve(va_h, "vaMapBuffer", VAMapBufferFn)
         unm_b = resolve(va_h, "vaUnmapBuffer", VAUnmapBufferFn)
@@ -255,7 +292,7 @@
         unless get_drm && init && term && max_p && qry_p && max_e && qry_e &&
                c_cfg && d_cfg && c_srf && d_srf && c_ctx && d_ctx &&
                c_buf && d_buf && b_pic && r_pic && e_pic && sync &&
-               d_img && x_img && map_b && unm_b
+               d_img && m_fmt && q_fmt && c_img && g_img && x_img && map_b && unm_b
           LibDL.dlclose(drm_h)
           LibDL.dlclose(va_h)
           return
@@ -267,7 +304,7 @@
           get_drm, init, term, max_p, qry_p, max_e, qry_e,
           c_cfg, d_cfg, c_srf, d_srf, c_ctx, d_ctx,
           c_buf, d_buf, b_pic, r_pic, e_pic, sync,
-          d_img, x_img, map_b, unm_b,
+          d_img, m_fmt, q_fmt, c_img, g_img, x_img, map_b, unm_b,
         )
       end
 
@@ -303,6 +340,7 @@
             decode_codecs = Set(String).new
             encode_codecs = Set(String).new
             decode_profiles = Hash(String, Int32).new
+            decode_profile_sets = Hash(String, Set(Int32)).new
             encode_profiles = Hash(String, {Int32, Int32}).new
 
             max_profiles = syms.va_max_num_profiles.call(dpy)
@@ -323,7 +361,12 @@
                     ep = entrypoints[j]
                     if ep == VA_ENTRYPOINT_VLD
                       decode_codecs.add(codec)
-                      decode_profiles[codec] ||= profile
+                      pset = decode_profile_sets[codec] ||= Set(Int32).new
+                      pset.add(profile)
+                      prev = decode_profiles[codec]?
+                      if prev.nil? || profile_priority(profile) > profile_priority(prev)
+                        decode_profiles[codec] = profile
+                      end
                     elsif ep == VA_ENTRYPOINT_ENC_SLICE || ep == VA_ENTRYPOINT_ENC_SLICE_LP
                       encode_codecs.add(codec)
                       encode_profiles[codec] ||= {profile, ep}
@@ -341,6 +384,7 @@
               decode_codecs: decode_codecs,
               encode_codecs: encode_codecs,
               decode_profiles: decode_profiles,
+              decode_profile_sets: decode_profile_sets,
               encode_profiles: encode_profiles,
               symbols: syms,
             )
@@ -368,27 +412,39 @@
     end
 
     def self.decode_supported?(codec : String) : Bool
-      # VA-API slice parameter submission is not yet implemented (VideoDecoder#decode_sample
-      # always raises), so honestly report false so callers fall back to software directly.
-      false
+      probe = VAAPI.probe
+      return false unless probe.available?
+      norm = VAAPI.normalize_codec(codec)
+      case norm
+      when "vp09"
+        if pset = probe.decode_profile_sets["vp09"]?
+          pset.includes?(VAAPI::VA_PROFILE_VP9_PROFILE0)
+        else
+          false
+        end
+      when "avc1"
+        probe.decode_profiles.has_key?("avc1")
+      else
+        false
+      end
     end
 
     def self.encode_supported?(codec : String) : Bool
-      # VA-API encode submission is not yet implemented (VideoEncoder#encode_frame
-      # always raises), so honestly report false so callers fall back to software directly.
+      # VA-API encode submission is not yet implemented, so honestly report false.
       false
     end
 
     # Linux VA-API hardware video decoder managing DRM render-node display,
-    # VAConfig, VASurface pool, and VAContext lifecycle. Raises `Kino::HW::Error`
-    # cleanly if VA-API or the requested codec is unavailable so callers can
-    # fall back to software decoding.
+    # VAConfig, VASurface pool, VAContext, and NV12 staging image lifecycle.
+    # Raises `Kino::HW::Error` cleanly if VA-API or the requested codec is
+    # unavailable so callers can fall back to software decoding.
     class VideoDecoder
       getter codec : String
       getter nal_length_size : Int32 = 4
       getter? closed : Bool = false
       property? zero_copy : Bool = false
 
+      @norm_codec : String
       @syms : VAAPI::Symbols
       @fd : Int32 = -1
       @display : Void* = Pointer(Void).null
@@ -397,6 +453,15 @@
       @surfaces : Array(UInt32) = [] of UInt32
       @width : Int32
       @height : Int32
+      @alloc_width : Int32 = 0
+      @alloc_height : Int32 = 0
+      @nv12_format : VAAPI::VAImageFormat? = nil
+      @staging_image : VAAPI::VAImage = VAAPI::VAImage.new
+      @has_staging_image : Bool = false
+      @staging_width : Int32 = 0
+      @staging_height : Int32 = 0
+      @vp9 : VAAPI::VP9Context? = nil
+      @h264 : VAAPI::H264Context? = nil
 
       def initialize(@codec : String, codec_config : Bytes = Bytes.empty, *, @width : Int32 = 0, @height : Int32 = 0)
         probe = VAAPI.probe
@@ -407,7 +472,19 @@
         end
 
         norm = VAAPI.normalize_codec(@codec)
-        profile = norm ? probe.decode_profiles[norm]? : nil
+        unless norm && Kino::HW.decode_supported?(@codec)
+          raise Error.new("VA-API hardware decoding is not supported for codec '#{@codec}'")
+        end
+
+        @norm_codec = norm
+        if @norm_codec == "avc1"
+          h264 = VAAPI::H264Context.new
+          h264.load_avcc(codec_config) unless codec_config.empty?
+          @nal_length_size = h264.nal_length_size
+          @h264 = h264
+        end
+
+        profile = select_va_profile(probe, norm)
         unless profile
           raise Error.new("VA-API hardware decoding is not supported for codec '#{@codec}'")
         end
@@ -430,6 +507,8 @@
           raise Error.new("vaInitialize failed for #{dev_path}")
         end
 
+        query_nv12_format!
+
         attrib = VAAPI::VAConfigAttrib.new(type: VAAPI::VA_CONFIG_ATTRIB_RT_FMT, value: VAAPI::VA_RT_FORMAT_YUV420)
         cfg_id = VAAPI::VA_INVALID_ID
         rc = @syms.va_create_config.call(@display, profile, VAAPI::VA_ENTRYPOINT_VLD, pointerof(attrib), 1_i32, pointerof(cfg_id))
@@ -439,7 +518,16 @@
         end
         @config_id = cfg_id
 
-        allocate_surfaces!(@width, @height) if @width > 0 && @height > 0
+        if @norm_codec == "vp09"
+          @vp9 = VAAPI::VP9Context.new
+          allocate_surfaces!(@width, @height, 12) if @width > 0 && @height > 0
+        elsif @norm_codec == "avc1"
+          if sps = @h264.try(&.active_sps)
+            allocate_surfaces!(sps.coded_width, sps.coded_height, 20)
+          elsif @width > 0 && @height > 0
+            allocate_surfaces!((@width + 15) & ~15, (@height + 15) & ~15, 20)
+          end
+        end
       end
 
       def decode_sample(sample : Bytes, *, pts : Float64 = 0.0, duration : Float64 = 0.0,
@@ -447,24 +535,22 @@
         raise Error.new("VideoDecoder is closed") if @closed
         return if sample.empty?
 
-        # Full bitstream-to-VA-API picture parameter/slice submission requires
-        # codec-specific parsed headers (VAPictureParameterBuffer* / VASliceParameterBuffer*).
-        # Raise a clean Error so callers (e.g. kino-h264) fall back to software cleanly.
-        raise Error.new("VA-API slice parameter submission for '#{@codec}' requires parsed codec headers; falling back to software")
+        case @norm_codec
+        when "vp09"
+          decode_vp9_sample(sample, pts: pts, duration: duration, index: index, keyframe: keyframe)
+        when "avc1"
+          decode_h264_sample(sample, pts: pts, duration: duration, index: index, keyframe: keyframe)
+        else
+          raise Error.new("VA-API decoding for '#{@codec}' is not implemented")
+        end
       end
 
       def close : Nil
         return if @closed
         @closed = true
         unless @display.null?
-          if @context_id != VAAPI::VA_INVALID_ID
-            @syms.va_destroy_context.call(@display, @context_id)
-            @context_id = VAAPI::VA_INVALID_ID
-          end
-          unless @surfaces.empty?
-            @syms.va_destroy_surfaces.call(@display, @surfaces.to_unsafe, @surfaces.size)
-            @surfaces.clear
-          end
+          destroy_staging_image
+          destroy_surfaces_and_context
           if @config_id != VAAPI::VA_INVALID_ID
             @syms.va_destroy_config.call(@display, @config_id)
             @config_id = VAAPI::VA_INVALID_ID
@@ -482,8 +568,392 @@
         close
       end
 
-      private def allocate_surfaces!(w : Int32, h : Int32) : Nil
-        surfs = Slice(UInt32).new(4, VAAPI::VA_INVALID_ID)
+      private def select_va_profile(probe : VAAPI::ProbeResult, norm : String) : Int32?
+        if norm == "avc1" && (pset = probe.decode_profile_sets["avc1"]?)
+          if sps = @h264.try(&.active_sps)
+            if sps.profile_idc == 66 && pset.includes?(VAAPI::VA_PROFILE_H264_CONSTRAINED_BASELINE)
+              return VAAPI::VA_PROFILE_H264_CONSTRAINED_BASELINE
+            elsif sps.profile_idc == 77 && pset.includes?(VAAPI::VA_PROFILE_H264_MAIN)
+              return VAAPI::VA_PROFILE_H264_MAIN
+            end
+          end
+          return VAAPI::VA_PROFILE_H264_HIGH if pset.includes?(VAAPI::VA_PROFILE_H264_HIGH)
+          return VAAPI::VA_PROFILE_H264_MAIN if pset.includes?(VAAPI::VA_PROFILE_H264_MAIN)
+          return VAAPI::VA_PROFILE_H264_CONSTRAINED_BASELINE if pset.includes?(VAAPI::VA_PROFILE_H264_CONSTRAINED_BASELINE)
+        end
+        probe.decode_profiles[norm]?
+      end
+
+      private def decode_h264_sample(
+        sample : Bytes,
+        *,
+        pts : Float64,
+        duration : Float64,
+        index : Int32,
+        keyframe : Bool,
+      ) : Kino::Video::Frame?
+        h264 = @h264 || raise Error.new("H.264 decoder state not initialized")
+        nals = h264.extract_nals(sample)
+        slice_nals = [] of Bytes
+
+        nals.each do |nal|
+          next if nal.empty?
+          nal_type = nal[0] & 0x1F_u8
+          case nal_type
+          when 7_u8 then h264.parse_sps(nal)
+          when 8_u8 then h264.parse_pps(nal)
+          when 1_u8, 5_u8
+            slice_nals << nal
+          end
+        end
+        return nil if slice_nals.empty?
+
+        first_slice = h264.parse_slice(slice_nals.first)
+        pps = h264.pps_map[first_slice.pps_id]? || raise Error.new("Unknown H.264 PPS id #{first_slice.pps_id}")
+        sps = h264.sps_map[pps.sps_id]? || raise Error.new("Unknown H.264 SPS id #{pps.sps_id}")
+
+        coded_w = sps.coded_width
+        coded_h = sps.coded_height
+        if @surfaces.empty? || coded_w != @alloc_width || coded_h != @alloc_height
+          h264.reset_dpb
+          allocate_surfaces!(coded_w, coded_h, 20)
+        end
+
+        target_surface = h264.pick_free_surface(@surfaces)
+        prepared = h264.prepare_picture(slice_nals, target_surface)
+
+        pic_param = prepared.pic_param
+        iq_matrix = prepared.iq_matrix
+
+        buf_ids = Array(UInt32).new(2 + prepared.slice_params.size * 2)
+        begin
+          buf_ids << create_buffer!(VAAPI::VA_PICTURE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibH264::VAPictureParameterBufferH264).to_u32, pointerof(pic_param).as(Void*))
+          buf_ids << create_buffer!(VAAPI::VA_IQ_MATRIX_BUFFER_TYPE, sizeof(VAAPI::LibH264::VAIQMatrixBufferH264).to_u32, pointerof(iq_matrix).as(Void*))
+
+          prepared.slice_params.each_with_index do |sp, idx|
+            slice_p = sp
+            nal = prepared.slice_nals[idx]
+            buf_ids << create_buffer!(VAAPI::VA_SLICE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibH264::VASliceParameterBufferH264).to_u32, pointerof(slice_p).as(Void*))
+            buf_ids << create_buffer!(VAAPI::VA_SLICE_DATA_BUFFER_TYPE, nal.size.to_u32, nal.to_unsafe.as(Void*))
+          end
+
+          submit_picture_array!(target_surface, buf_ids)
+        ensure
+          buf_ids.reverse_each do |bid|
+            @syms.va_destroy_buffer.call(@display, bid)
+          end
+        end
+
+        h264.commit_picture(prepared, target_surface)
+
+        read_surface_nv12(
+          target_surface,
+          sps.display_width,
+          sps.display_height,
+          crop_left: sps.crop_left_px,
+          crop_top: sps.crop_top_px,
+          pts: pts,
+          duration: duration,
+          index: index,
+          keyframe: keyframe || prepared.keyframe,
+          color_space: sps.display_height >= 720 ? ColorSpace::BT709 : ColorSpace::BT601,
+          color_range: ColorRange::Limited,
+        )
+      end
+
+      private def submit_picture_array!(surface_id : UInt32, buffers : Array(UInt32)) : Nil
+        rc = @syms.va_begin_picture.call(@display, @context_id, surface_id)
+        raise Error.new("vaBeginPicture failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+
+        rc = @syms.va_render_picture.call(@display, @context_id, buffers.to_unsafe, buffers.size)
+        unless rc == VAAPI::VA_STATUS_SUCCESS
+          @syms.va_end_picture.call(@display, @context_id)
+          raise Error.new("vaRenderPicture failed (#{rc})")
+        end
+
+        rc = @syms.va_end_picture.call(@display, @context_id)
+        raise Error.new("vaEndPicture failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+
+        rc = @syms.va_sync_surface.call(@display, surface_id)
+        raise Error.new("vaSyncSurface failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+      end
+
+      private def decode_vp9_sample(
+        sample : Bytes,
+        *,
+        pts : Float64,
+        duration : Float64,
+        index : Int32,
+        keyframe : Bool,
+      ) : Kino::Video::Frame?
+        vp9 = @vp9 || raise Error.new("VP9 decoder state not initialized")
+        subframes = VAAPI::VP9Context.split_superframe(sample)
+        shown_frame : Kino::Video::Frame? = nil
+
+        subframes.each do |subframe|
+          next if subframe.empty?
+          parsed = vp9.parse_frame(subframe)
+
+          if parsed.show_existing_frame?
+            surf = vp9.ref_surfaces[parsed.frame_to_show_map_idx]
+            next if surf == VAAPI::VA_INVALID_ID
+            shown_frame = read_surface_nv12(
+              surf,
+              parsed.width,
+              parsed.height,
+              pts: pts,
+              duration: duration,
+              index: index,
+              keyframe: keyframe,
+              color_space: parsed.color_space,
+              color_range: parsed.color_range,
+            )
+            next
+          end
+
+          raise Error.new("VP9 frame has invalid dimensions #{parsed.width}x#{parsed.height}") unless parsed.width > 0 && parsed.height > 0
+
+          # Ensure surfaces & context are allocated and large enough.
+          if @surfaces.empty? || (parsed.keyframe? && (parsed.width != @alloc_width || parsed.height != @alloc_height)) ||
+             parsed.width > @alloc_width || parsed.height > @alloc_height
+            vp9.reset_surfaces if parsed.keyframe? || @surfaces.empty?
+            allocate_surfaces!(parsed.width, parsed.height, 12)
+          end
+
+          target_surface = vp9.pick_free_surface(@surfaces)
+
+          pic_param = parsed.pic_param
+          slice_param = parsed.slice_param
+
+          pic_buf = create_buffer!(VAAPI::VA_PICTURE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibVP9::VADecPictureParameterBufferVP9).to_u32, pointerof(pic_param).as(Void*))
+          slice_buf = create_buffer!(VAAPI::VA_SLICE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibVP9::VASliceParameterBufferVP9).to_u32, pointerof(slice_param).as(Void*))
+          data_buf = create_buffer!(VAAPI::VA_SLICE_DATA_BUFFER_TYPE, subframe.size.to_u32, subframe.to_unsafe.as(Void*))
+
+          begin
+            submit_picture!(target_surface, StaticArray[pic_buf, slice_buf, data_buf])
+          ensure
+            @syms.va_destroy_buffer.call(@display, data_buf)
+            @syms.va_destroy_buffer.call(@display, slice_buf)
+            @syms.va_destroy_buffer.call(@display, pic_buf)
+          end
+
+          vp9.update_references(parsed.refresh_frame_flags, target_surface, parsed.width, parsed.height)
+
+          if parsed.show_frame?
+            shown_frame = read_surface_nv12(
+              target_surface,
+              parsed.width,
+              parsed.height,
+              pts: pts,
+              duration: duration,
+              index: index,
+              keyframe: keyframe || parsed.keyframe?,
+              color_space: parsed.color_space,
+              color_range: parsed.color_range,
+            )
+          end
+        end
+
+        shown_frame
+      end
+
+      private def create_buffer!(buf_type : Int32, size : UInt32, data : Void*) : UInt32
+        buf_id = VAAPI::VA_INVALID_ID
+        rc = @syms.va_create_buffer.call(@display, @context_id, buf_type, size, 1_u32, data, pointerof(buf_id))
+        unless rc == VAAPI::VA_STATUS_SUCCESS
+          raise Error.new("vaCreateBuffer(type=#{buf_type}, size=#{size}) failed (#{rc})")
+        end
+        buf_id
+      end
+
+      private def submit_picture!(surface_id : UInt32, buffers : StaticArray(UInt32, N)) : Nil forall N
+        rc = @syms.va_begin_picture.call(@display, @context_id, surface_id)
+        raise Error.new("vaBeginPicture failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+
+        bufs = buffers
+        rc = @syms.va_render_picture.call(@display, @context_id, bufs.to_unsafe, N)
+        unless rc == VAAPI::VA_STATUS_SUCCESS
+          @syms.va_end_picture.call(@display, @context_id)
+          raise Error.new("vaRenderPicture failed (#{rc})")
+        end
+
+        rc = @syms.va_end_picture.call(@display, @context_id)
+        raise Error.new("vaEndPicture failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+
+        rc = @syms.va_sync_surface.call(@display, surface_id)
+        raise Error.new("vaSyncSurface failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+      end
+
+      private def query_nv12_format! : Nil
+        max_fmts = @syms.va_max_num_image_formats.call(@display)
+        return if max_fmts <= 0
+        fmts = Slice.new(max_fmts) { VAAPI::VAImageFormat.new }
+        num_fmts = 0_i32
+        return unless @syms.va_query_image_formats.call(@display, fmts.to_unsafe, pointerof(num_fmts)) == VAAPI::VA_STATUS_SUCCESS
+        num_fmts.times do |i|
+          if fmts[i].fourcc == VAAPI::VA_FOURCC_NV12
+            @nv12_format = fmts[i]
+            return
+          end
+        end
+      end
+
+      private def ensure_staging_image!(w : Int32, h : Int32) : VAAPI::VAImage
+        if @has_staging_image && @staging_width == w && @staging_height == h
+          return @staging_image
+        end
+        destroy_staging_image
+        fmt = @nv12_format || raise Error.new("VA-API driver does not support NV12 image readback")
+        img = VAAPI::VAImage.new
+        rc = @syms.va_create_image.call(@display, pointerof(fmt), w, h, pointerof(img))
+        raise Error.new("vaCreateImage(NV12, #{w}x#{h}) failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+        @staging_image = img
+        @has_staging_image = true
+        @staging_width = w
+        @staging_height = h
+        img
+      end
+
+      private def destroy_staging_image : Nil
+        if @has_staging_image
+          @syms.va_destroy_image.call(@display, @staging_image.image_id)
+          @has_staging_image = false
+          @staging_width = 0
+          @staging_height = 0
+        end
+      end
+
+      private def read_surface_nv12(
+        surface_id : UInt32,
+        width : Int32,
+        height : Int32,
+        *,
+        pts : Float64,
+        duration : Float64,
+        index : Int32,
+        keyframe : Bool,
+        color_space : ColorSpace,
+        color_range : ColorRange,
+        crop_left : Int32 = 0,
+        crop_top : Int32 = 0,
+      ) : Kino::Video::Frame
+        # Fast path: try vaDeriveImage if it yields an NV12 image directly.
+        derived = VAAPI::VAImage.new
+        if @syms.va_derive_image.call(@display, surface_id, pointerof(derived)) == VAAPI::VA_STATUS_SUCCESS
+          begin
+            if derived.format.fourcc == VAAPI::VA_FOURCC_NV12
+              return extract_nv12_from_image(
+                derived, width, height,
+                crop_left: crop_left, crop_top: crop_top,
+                pts: pts, duration: duration, index: index, keyframe: keyframe,
+                color_space: color_space, color_range: color_range,
+              )
+            end
+          ensure
+            @syms.va_destroy_image.call(@display, derived.image_id)
+          end
+        end
+
+        # Reliable path (required on Intel DG2/Arc discrete GPUs): vaGetImage into cached NV12 VAImage.
+        req_w = (width + 1) & ~1
+        req_h = (height + 1) & ~1
+        img = ensure_staging_image!(req_w, req_h)
+        rc = @syms.va_get_image.call(
+          @display,
+          surface_id,
+          crop_left,
+          crop_top,
+          req_w.to_u32,
+          req_h.to_u32,
+          img.image_id,
+        )
+        raise Error.new("vaGetImage failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+
+        extract_nv12_from_image(
+          img, width, height,
+          crop_left: 0, crop_top: 0,
+          pts: pts, duration: duration, index: index, keyframe: keyframe,
+          color_space: color_space, color_range: color_range,
+        )
+      end
+
+      private def extract_nv12_from_image(
+        img : VAAPI::VAImage,
+        width : Int32,
+        height : Int32,
+        *,
+        crop_left : Int32,
+        crop_top : Int32,
+        pts : Float64,
+        duration : Float64,
+        index : Int32,
+        keyframe : Bool,
+        color_space : ColorSpace,
+        color_range : ColorRange,
+      ) : Kino::Video::Frame
+        ptr = Pointer(Void).null
+        rc = @syms.va_map_buffer.call(@display, img.buf, pointerof(ptr))
+        raise Error.new("vaMapBuffer failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+
+        begin
+          base = ptr.as(UInt8*)
+          y_pitch = img.pitches[0].to_i32
+          y_off = img.offsets[0].to_i32
+          uv_pitch = img.pitches[1].to_i32
+          uv_off = img.offsets[1].to_i32
+
+          uv_w = (width + 1) // 2
+          uv_h = (height + 1) // 2
+          uv_row_bytes = uv_w * 2
+
+          y_bytes = Bytes.new(width * height)
+          height.times do |row|
+            src = base + y_off + (crop_top + row) * y_pitch + crop_left
+            y_bytes[row * width, width].copy_from(src, width)
+          end
+
+          uv_bytes = Bytes.new(uv_row_bytes * uv_h)
+          uv_crop_x = (crop_left >> 1) * 2
+          uv_crop_y = crop_top >> 1
+          uv_h.times do |row|
+            src = base + uv_off + (uv_crop_y + row) * uv_pitch + uv_crop_x
+            uv_bytes[row * uv_row_bytes, uv_row_bytes].copy_from(src, uv_row_bytes)
+          end
+
+          Kino::Video::Frame.new(
+            width,
+            height,
+            PixelFormat::NV12,
+            [y_bytes, uv_bytes],
+            [width, uv_row_bytes],
+            pts: pts,
+            duration: duration,
+            index: index,
+            keyframe: keyframe,
+            color_space: color_space,
+            color_range: color_range,
+          )
+        ensure
+          @syms.va_unmap_buffer.call(@display, img.buf)
+        end
+      end
+
+      private def destroy_surfaces_and_context : Nil
+        if @context_id != VAAPI::VA_INVALID_ID
+          @syms.va_destroy_context.call(@display, @context_id)
+          @context_id = VAAPI::VA_INVALID_ID
+        end
+        unless @surfaces.empty?
+          @syms.va_destroy_surfaces.call(@display, @surfaces.to_unsafe, @surfaces.size)
+          @surfaces.clear
+        end
+        @alloc_width = 0
+        @alloc_height = 0
+      end
+
+      private def allocate_surfaces!(w : Int32, h : Int32, count : Int32) : Nil
+        destroy_surfaces_and_context
+        surfs = Slice(UInt32).new(count, VAAPI::VA_INVALID_ID)
         rc = @syms.va_create_surfaces.call(
           @display,
           VAAPI::VA_RT_FORMAT_YUV420,
@@ -495,10 +965,11 @@
           0_u32,
         )
         unless rc == VAAPI::VA_STATUS_SUCCESS
-          close
-          raise Error.new("vaCreateSurfaces failed (#{rc})")
+          raise Error.new("vaCreateSurfaces(#{w}x#{h}, count=#{count}) failed (#{rc})")
         end
         @surfaces = surfs.to_a
+        @alloc_width = w
+        @alloc_height = h
 
         ctx_id = VAAPI::VA_INVALID_ID
         rc = @syms.va_create_context.call(
@@ -512,8 +983,8 @@
           pointerof(ctx_id),
         )
         unless rc == VAAPI::VA_STATUS_SUCCESS
-          close
-          raise Error.new("vaCreateContext failed (#{rc})")
+          destroy_surfaces_and_context
+          raise Error.new("vaCreateContext(#{w}x#{h}) failed (#{rc})")
         end
         @context_id = ctx_id
       end

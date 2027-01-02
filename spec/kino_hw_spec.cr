@@ -176,9 +176,24 @@ describe Kino::HW do
       Kino::HW.decode_supported?("avc1").should eq(Kino::HW.decode_supported?("avc3"))
       Kino::HW.decode_supported?("hvc1").should eq(Kino::HW.decode_supported?("hev1"))
       Kino::HW.encode_supported?("vp09").should be_false
+    {% elsif flag?(:linux) %}
+      probe = Kino::HW::VAAPI.probe
+      Kino::HW.decode_supported?("apch").should be_false
+      Kino::HW.decode_supported?("hvc1").should be_false
+      Kino::HW.decode_supported?("hev1").should be_false
+      Kino::HW.decode_supported?("av01").should be_false
+      Kino::HW.decode_supported?("av1").should be_false
+      Kino::HW.decode_supported?("avc1").should eq(Kino::HW.decode_supported?("avc3"))
+      Kino::HW.decode_supported?("vp09").should eq(Kino::HW.decode_supported?("vp9"))
+      expected_vp9 = probe.available? && (probe.decode_profile_sets["vp09"]?.try(&.includes?(Kino::HW::VAAPI::VA_PROFILE_VP9_PROFILE0)) || false)
+      expected_avc = probe.available? && probe.decode_profiles.has_key?("avc1")
+      Kino::HW.decode_supported?("vp09").should eq(expected_vp9)
+      Kino::HW.decode_supported?("avc1").should eq(expected_avc)
+      %w[avc1 avc3 hvc1 hev1 vp09 vp9 av01 av1 apch].each do |codec|
+        Kino::HW.encode_supported?(codec).should be_false
+      end
     {% else %}
-      # Linux VA-API (requires per-codec slice parameter builders) and fallback
-      # backends do not implement decode/encode submission yet, so they must
+      # Fallback backend does not implement hardware decode/encode, so it must
       # honestly report false.
       %w[avc1 avc3 hvc1 hev1 vp09 vp9 av01 av1 apch].each do |codec|
         Kino::HW.decode_supported?(codec).should be_false
@@ -259,7 +274,7 @@ describe Kino::HW do
     offscreen.to_rgba.should eq(base_rgba)
   end
 
-  it "hardware-decodes ffmpeg VP9 samples via VideoToolbox when supported" do
+  it "hardware-decodes ffmpeg VP9 samples when supported" do
     next unless Kino::HW.available? && Kino::HW.decode_supported?("vp09")
     ffmpeg = Process.find_executable("ffmpeg")
     next unless ffmpeg
@@ -407,6 +422,299 @@ describe Kino::HW do
       end
     end
   end
+
+  it "hardware-decodes ffmpeg VP9 streams matching yuv420p reference frames" do
+    next unless Kino::HW.available? && Kino::HW.decode_supported?("vp09")
+    ffmpeg = Process.find_executable("ffmpeg")
+    next unless ffmpeg
+
+    [
+      ["-c:v", "libvpx-vp9", "-b:v", "400k", "-auto-alt-ref", "1", "-lag-in-frames", "10"],
+      ["-c:v", "libvpx-vp9", "-aq-mode", "2", "-crf", "28", "-b:v", "0"],
+    ].each do |enc_args|
+      ivf_tmp = File.tempfile("kino-hw-vp9-ref", ".ivf")
+      yuv_tmp = File.tempfile("kino-hw-vp9-ref", ".yuv")
+      begin
+        enc_ok = Process.run(
+          ffmpeg,
+          ["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=1"] +
+          enc_args + ["-pix_fmt", "yuv420p", ivf_tmp.path],
+          output: Process::Redirect::Close,
+          error: Process::Redirect::Close,
+        ).success?
+        next unless enc_ok
+
+        dec_ok = Process.run(
+          ffmpeg,
+          ["-y", "-v", "error", "-i", ivf_tmp.path, "-f", "rawvideo", "-pix_fmt", "yuv420p", yuv_tmp.path],
+          output: Process::Redirect::Close,
+          error: Process::Redirect::Close,
+        ).success?
+        next unless dec_ok
+
+        w, h, packets = extract_ivf_packets(File.read(ivf_tmp.path).to_slice)
+        ref_yuv = File.read(yuv_tmp.path).to_slice
+        y_sz = w * h
+        uv_sz = ((w + 1) // 2) * ((h + 1) // 2)
+        frame_sz = y_sz + uv_sz * 2
+        ref_count = ref_yuv.size // frame_sz
+        ref_count.should be >= 20
+
+        frames = [] of Kino::Video::Frame
+        dec = Kino::HW::VideoDecoder.new("vp09", width: w, height: h)
+        begin
+          packets.each_with_index do |pkt, idx|
+            if frame = dec.decode_sample(pkt, pts: idx / 25.0, duration: 1.0 / 25.0, index: idx)
+              frames << frame
+            end
+          end
+        ensure
+          dec.close
+        end
+
+        frames.size.should eq(ref_count)
+        y_out = Bytes.new(y_sz)
+        u_out = Bytes.new(uv_sz)
+        v_out = Bytes.new(uv_sz)
+        frames.each_with_index do |frame, i|
+          frame.width.should eq(w)
+          frame.height.should eq(h)
+          frame.pixel_format.should eq(Kino::Video::PixelFormat::NV12)
+          frame.to_i420(y_out, u_out, v_out)
+          base = i * frame_sz
+          plane_psnr(y_out, ref_yuv[base, y_sz]).should be > 45.0
+          plane_psnr(u_out, ref_yuv[base + y_sz, uv_sz]).should be > 45.0
+          plane_psnr(v_out, ref_yuv[base + y_sz + uv_sz, uv_sz]).should be > 45.0
+        end
+      ensure
+        ivf_tmp.delete
+        yuv_tmp.delete
+      end
+    end
+  end
+
+  {% if flag?(:linux) %}
+    it "matches libva 2.22 C ABI struct sizes and builds H.264 VA-API parameter buffers" do
+      sizeof(Kino::HW::VAAPI::VAImageFormat).should eq(48)
+      sizeof(Kino::HW::VAAPI::VAImage).should eq(120)
+      sizeof(Kino::HW::VAAPI::LibVP9::VADecPictureParameterBufferVP9).should eq(92)
+      sizeof(Kino::HW::VAAPI::LibVP9::VASegmentParameterVP9).should eq(36)
+      sizeof(Kino::HW::VAAPI::LibVP9::VASliceParameterBufferVP9).should eq(316)
+      sizeof(Kino::HW::VAAPI::LibH264::VAPictureH264).should eq(36)
+      sizeof(Kino::HW::VAAPI::LibH264::VAPictureParameterBufferH264).should eq(672)
+      sizeof(Kino::HW::VAAPI::LibH264::VAIQMatrixBufferH264).should eq(240)
+      sizeof(Kino::HW::VAAPI::LibH264::VASliceParameterBufferH264).should eq(3128)
+
+      # Synthesize a High-profile 320x240 SPS (profile_idc=100, POC type 0, max_ref=4)
+      # and CABAC+8x8dct PPS, plus IDR, P, and B slices to verify DPB + RefPicList0/1.
+      sps_nal = build_test_h264_sps(profile_idc: 100, level_idc: 31, width_mbs: 20, height_mbs: 15, max_ref: 4)
+      pps_nal = build_test_h264_pps(cabac: true, transform_8x8: true, weighted_bipred_idc: 2)
+      avcc = Kino::HW::AnnexB.build_avcc(sps_nal, pps_nal)
+
+      ctx = Kino::HW::VAAPI::H264Context.new
+      ctx.load_avcc(avcc)
+      sps = ctx.active_sps.not_nil!
+      sps.profile_idc.should eq(100)
+      sps.display_width.should eq(320)
+      sps.display_height.should eq(240)
+
+      pps = ctx.pps_map[0]
+      pps.entropy_coding_mode_flag.should be_true
+      pps.transform_8x8_mode_flag.should be_true
+
+      pool = (10_u32..29_u32).to_a
+
+      # Frame 0: IDR (frame_num=0, poc_lsb=0)
+      idr_nal = build_test_h264_slice(nal_ref_idc: 3, nal_type: 5, slice_type: 2, frame_num: 0, poc_lsb: 0, cabac: true)
+      s0 = ctx.pick_free_surface(pool)
+      prep0 = ctx.prepare_picture([idr_nal], s0)
+      prep0.pic_param.curr_pic.picture_id.should eq(s0)
+      prep0.pic_param.curr_pic.top_field_order_cnt.should eq(0)
+      prep0.pic_param.picture_width_in_mbs_minus1.should eq(19_u16)
+      prep0.pic_param.picture_height_in_mbs_minus1.should eq(14_u16)
+      (prep0.pic_param.pic_fields & 1_u32).should eq(1_u32)        # entropy_coding_mode_flag
+      ((prep0.pic_param.pic_fields >> 4) & 1_u32).should eq(1_u32) # transform_8x8_mode_flag
+      prep0.slice_params[0].slice_type.should eq(2_u8)
+      ctx.commit_picture(prep0, s0)
+      ctx.dpb.size.should eq(1)
+
+      # Frame 1: P ref (frame_num=1, poc_lsb=4)
+      p_nal = build_test_h264_slice(nal_ref_idc: 2, nal_type: 1, slice_type: 0, frame_num: 1, poc_lsb: 4, cabac: true)
+      s1 = ctx.pick_free_surface(pool)
+      s1.should_not eq(s0)
+      prep1 = ctx.prepare_picture([p_nal], s1)
+      prep1.pic_param.curr_pic.top_field_order_cnt.should eq(4)
+      prep1.slice_params[0].ref_pic_list0[0].picture_id.should eq(s0)
+      ctx.commit_picture(prep1, s1)
+      ctx.dpb.size.should eq(2)
+
+      # Frame 2: B non-ref (frame_num=2, poc_lsb=2 -> L0 should have POC 0 (s0), L1 should have POC 4 (s1))
+      b_nal = build_test_h264_slice(nal_ref_idc: 0, nal_type: 1, slice_type: 1, frame_num: 2, poc_lsb: 2, cabac: true)
+      s2 = ctx.pick_free_surface(pool)
+      prep2 = ctx.prepare_picture([b_nal], s2)
+      prep2.pic_param.curr_pic.top_field_order_cnt.should eq(2)
+      prep2.slice_params[0].slice_type.should eq(1_u8)
+      prep2.slice_params[0].ref_pic_list0[0].picture_id.should eq(s0)
+      prep2.slice_params[0].ref_pic_list1[0].picture_id.should eq(s1)
+      ctx.commit_picture(prep2, s2)
+      ctx.dpb.size.should eq(2) # non-ref B does not enter DPB
+    end
+  {% end %}
+end
+
+private def plane_psnr(a : Bytes, b : Bytes) : Float64
+  mse = 0.0
+  a.size.times do |i|
+    d = a[i].to_f64 - b[i].to_f64
+    mse += d * d
+  end
+  mse /= a.size.to_f64
+  return 99.0 if mse < 1e-6
+  10.0 * Math.log10((255.0 * 255.0) / mse)
+end
+
+private def extract_ivf_packets(data : Bytes) : {Int32, Int32, Array(Bytes)}
+  le = IO::ByteFormat::LittleEndian
+  w = le.decode(UInt16, data[12, 2]).to_i32
+  h = le.decode(UInt16, data[14, 2]).to_i32
+  pos = 32
+  packets = [] of Bytes
+  while pos + 12 <= data.size
+    sz = le.decode(UInt32, data[pos, 4]).to_i32
+    pos += 12
+    break if pos + sz > data.size
+    packets << data[pos, sz]
+    pos += sz
+  end
+  {w, h, packets}
+end
+
+private class TestBitWriter
+  @bits = [] of Int32
+
+  def write_bits(val : Int32, n : Int32) : Nil
+    (n - 1).downto(0) { |i| @bits << ((val >> i) & 1) }
+  end
+
+  def write_ue(val : Int32) : Nil
+    code = val + 1
+    bits = 0
+    tmp = code
+    while tmp > 0
+      bits += 1
+      tmp >>= 1
+    end
+    (bits - 1).times { @bits << 0 }
+    write_bits(code, bits)
+  end
+
+  def write_se(val : Int32) : Nil
+    code = val <= 0 ? (-2 * val) : (2 * val - 1)
+    write_ue(code)
+  end
+
+  def finish_nal(header_byte : UInt8) : Bytes
+    @bits << 1 # rbsp_stop_one_bit
+    while (@bits.size & 7) != 0
+      @bits << 0
+    end
+    io = IO::Memory.new
+    io.write_byte(header_byte)
+    zeros = 0
+    (@bits.size // 8).times do |i|
+      b = 0_u8
+      8.times { |j| b = (b << 1) | @bits[i * 8 + j].to_u8 }
+      if zeros == 2 && b <= 3_u8
+        io.write_byte(0x03_u8)
+        zeros = 0
+      end
+      io.write_byte(b)
+      zeros = b == 0_u8 ? zeros + 1 : 0
+    end
+    io.to_slice
+  end
+end
+
+private def build_test_h264_sps(*, profile_idc : Int32, level_idc : Int32, width_mbs : Int32, height_mbs : Int32, max_ref : Int32) : Bytes
+  bw = TestBitWriter.new
+  bw.write_bits(profile_idc, 8)
+  bw.write_bits(0, 8) # constraints
+  bw.write_bits(level_idc, 8)
+  bw.write_ue(0) # sps_id
+  if profile_idc == 100
+    bw.write_ue(1)      # chroma_format_idc = 4:2:0
+    bw.write_ue(0)      # bit_depth_luma_minus8
+    bw.write_ue(0)      # bit_depth_chroma_minus8
+    bw.write_bits(0, 1) # qpprime_y_zero_transform_bypass_flag
+    bw.write_bits(0, 1) # seq_scaling_matrix_present_flag
+  end
+  bw.write_ue(0) # log2_max_frame_num_minus4 (4 bits)
+  bw.write_ue(0) # pic_order_cnt_type = 0
+  bw.write_ue(0) # log2_max_pic_order_cnt_lsb_minus4 (4 bits)
+  bw.write_ue(max_ref)
+  bw.write_bits(0, 1) # gaps_in_frame_num_value_allowed_flag
+  bw.write_ue(width_mbs - 1)
+  bw.write_ue(height_mbs - 1)
+  bw.write_bits(1, 1) # frame_mbs_only_flag
+  bw.write_bits(1, 1) # direct_8x8_inference_flag
+  bw.write_bits(0, 1) # frame_cropping_flag
+  bw.write_bits(0, 1) # vui_parameters_present_flag
+  bw.finish_nal(0x67_u8)
+end
+
+private def build_test_h264_pps(*, cabac : Bool, transform_8x8 : Bool, weighted_bipred_idc : Int32) : Bytes
+  bw = TestBitWriter.new
+  bw.write_ue(0) # pps_id
+  bw.write_ue(0) # sps_id
+  bw.write_bits(cabac ? 1 : 0, 1)
+  bw.write_bits(0, 1) # pic_order_present_flag
+  bw.write_ue(0)      # num_slice_groups_minus1
+  bw.write_ue(0)      # num_ref_idx_l0_default_active_minus1
+  bw.write_ue(0)      # num_ref_idx_l1_default_active_minus1
+  bw.write_bits(0, 1) # weighted_pred_flag
+  bw.write_bits(weighted_bipred_idc, 2)
+  bw.write_se(0)      # pic_init_qp_minus26
+  bw.write_se(0)      # pic_init_qs_minus26
+  bw.write_se(0)      # chroma_qp_index_offset
+  bw.write_bits(1, 1) # deblocking_filter_control_present_flag
+  bw.write_bits(0, 1) # constrained_intra_pred_flag
+  bw.write_bits(0, 1) # redundant_pic_cnt_present_flag
+  if transform_8x8
+    bw.write_bits(1, 1) # transform_8x8_mode_flag
+    bw.write_bits(0, 1) # pic_scaling_matrix_present_flag
+    bw.write_se(0)      # second_chroma_qp_index_offset
+  end
+  bw.finish_nal(0x68_u8)
+end
+
+private def build_test_h264_slice(*, nal_ref_idc : Int32, nal_type : Int32, slice_type : Int32, frame_num : Int32, poc_lsb : Int32, cabac : Bool) : Bytes
+  bw = TestBitWriter.new
+  bw.write_ue(0)          # first_mb_in_slice
+  bw.write_ue(slice_type) # slice_type
+  bw.write_ue(0)          # pps_id
+  bw.write_bits(frame_num, 4)
+  bw.write_ue(0) if nal_type == 5 # idr_pic_id
+  bw.write_bits(poc_lsb, 4)
+  bw.write_bits(1, 1) if slice_type == 1 # direct_spatial_mv_pred_flag
+  if slice_type == 0 || slice_type == 1
+    bw.write_bits(0, 1)                    # num_ref_idx_active_override_flag
+    bw.write_bits(0, 1)                    # ref_pic_list_mod_l0
+    bw.write_bits(0, 1) if slice_type == 1 # ref_pic_list_mod_l1
+  end
+  if nal_ref_idc != 0
+    if nal_type == 5
+      bw.write_bits(0, 1) # no_output_of_prior_pics
+      bw.write_bits(0, 1) # long_term_reference_flag
+    else
+      bw.write_bits(0, 1) # adaptive_ref_pic_marking_mode_flag
+    end
+  end
+  bw.write_ue(0) if cabac && slice_type != 2 # cabac_init_idc
+  bw.write_se(0)                             # slice_qp_delta
+  bw.write_ue(0)                             # disable_deblocking_filter_idc
+  bw.write_se(0)                             # alpha
+  bw.write_se(0)                             # beta
+  bw.finish_nal(((nal_ref_idc << 5) | nal_type).to_u8)
 end
 
 private def mp4_child_offset(btype : String) : Int32?
