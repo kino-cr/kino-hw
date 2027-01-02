@@ -67,7 +67,7 @@ describe Kino::HW do
   end
 
   it "round-trips hardware H.264 encode and decode over IO streams when hardware acceleration is available" do
-    next unless Kino::HW.available?
+    next unless Kino::HW.available? && Kino::HW.encode_supported?("avc1") && Kino::HW.decode_supported?("avc1")
 
     width = 128
     height = 96
@@ -107,7 +107,7 @@ describe Kino::HW do
   end
 
   it "hardware-decodes real ffmpeg H.264 Annex-B streams when hardware acceleration is available" do
-    next unless Kino::HW.available?
+    next unless Kino::HW.available? && Kino::HW.decode_supported?("avc1")
     ffmpeg = Process.find_executable("ffmpeg")
     next unless ffmpeg
 
@@ -169,9 +169,17 @@ describe Kino::HW do
       Kino::HW.encode_supported?("avc1").should be_true
       Kino::HW.encode_supported?("hvc1").should be_true
       Kino::HW.encode_supported?("vp09").should be_false
+    {% elsif flag?(:win32) %}
+      # Media Foundation dynamically probes installed MFTs via MFTEnumEx;
+      # ProRes is never supported and codec aliases must agree.
+      Kino::HW.decode_supported?("apch").should be_false
+      Kino::HW.decode_supported?("avc1").should eq(Kino::HW.decode_supported?("avc3"))
+      Kino::HW.decode_supported?("hvc1").should eq(Kino::HW.decode_supported?("hev1"))
+      Kino::HW.encode_supported?("vp09").should be_false
     {% else %}
-      # VA-API, Media Foundation, and fallback backends do not yet implement
-      # hardware decode/encode pipelines, so they must honestly report false.
+      # Linux VA-API (requires per-codec slice parameter builders) and fallback
+      # backends do not implement decode/encode submission yet, so they must
+      # honestly report false.
       %w[avc1 avc3 hvc1 hev1 vp09 vp9 av01 av1 apch].each do |codec|
         Kino::HW.decode_supported?(codec).should be_false
         Kino::HW.encode_supported?(codec).should be_false
