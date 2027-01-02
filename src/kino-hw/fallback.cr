@@ -46,6 +46,7 @@
       getter codec : String
       getter avcc_config : Bytes = Bytes.empty
       getter hvcc_config : Bytes = Bytes.empty
+      getter av1c_config : Bytes = Bytes.empty
       getter? closed : Bool = false
 
       def initialize(@width : Int32, @height : Int32, *, @fps : Int32 = 30, @bitrate : Int32 = 2_000_000, @codec : String = "avc1")

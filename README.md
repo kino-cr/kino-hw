@@ -12,6 +12,11 @@ Shared raw video frame interchange (`Kino::Video::Frame`: planar `NV12`, `I420`,
     - **HEVC (`hvc1` / `hev1`, 8-bit Main)**: SPS/PPS/slice segment parser, B-frames, SAO, WPP, tiles, weighted prediction, scaling lists, RPS/DPB (`VAPictureParameterBufferHEVC` + `VAIQMatrixBufferHEVC` + `VASliceParameterBufferHEVC`).
     - **VP9 (`vp09` / `vp9`, 8-bit Profile 0)**: Superframe splitting, uncompressed header parser, persistent loop-filter & segmentation state, lossless & tiled streams, 8-slot reference pool (`VADecPictureParameterBufferVP9` + `VASliceParameterBufferVP9`).
     - **AV1 (`av01` / `av1`, 8-bit Profile 0)**: OBU & tile-group parser, sequence/frame header, CDEF, loop restoration, segmentation, global motion, film grain, 8-slot reference pool (`VADecPictureParameterBufferAV1` + `VASliceParameterBufferAV1`).
-    - **VA-API encoding**: Honestly reports `false` from `encode_supported?` so higher-level shards fall back cleanly to software encoders.
+    - **VA-API encoding**: Live-verified hardware encoding (`VAEntrypointEncSlice` / `VAEntrypointEncSliceLP`, NV12 upload via `vaPutImage`, CBR/VBR/CQP rate control) across all four codecs on Intel Arc A310 (`iHD 26.1.5`), round-tripped through both `Kino::HW::VideoDecoder` and `ffmpeg`:
+      - **H.264 (`avc1` / `avc3`)**: Low-delay IPPP, packed SPS/PPS headers, `avcC` config + AVCC-framed samples.
+      - **HEVC (`hvc1` / `hev1`)**: Low-delay IPPP with dynamic `VAConfigAttribEncHEVCFeatures` probing, packed VPS/SPS/PPS + slice headers, `hvcC` config + HVCC-framed samples.
+      - **VP9 (`vp09` / `vp9`)**: Low-delay IPPP, 64x64 superblock-aligned NV12 surfaces, raw VP9 frames.
+      - **AV1 (`av01` / `av1`)**: Low-delay IPPP with dynamic `VAConfigAttribEncAV1Ext2` probing, packed Sequence Header + Frame Header OBUs with BRC bit-offset patching, `av1C` config + AV1 temporal unit OBUs.
+      - `encode_supported?(codec)` honestly returns `true` only when the active GPU exposes a matching VA-API encode profile/entrypoint, otherwise `false` so higher-level shards fall back cleanly to software encoders.
   - **Windows**: Media Foundation MFT decode & encode via dynamic `MFTEnumEx` probing (unverified at runtime on Linux/macOS).
 - **Direct `IO` Streaming**: Supports both packetized container samples (AVCC/HVCC for `kino-mp4`, MKV, etc.) and Annex-B elementary streams directly over Crystal `IO`.

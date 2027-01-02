@@ -3,6 +3,10 @@
   require "./vaapi/h264"
   require "./vaapi/hevc"
   require "./vaapi/vp9"
+  require "./vaapi/enc_av1"
+  require "./vaapi/enc_h264"
+  require "./vaapi/enc_hevc"
+  require "./vaapi/enc_vp9"
 
   module Kino::HW
     # Runtime-loaded Linux VA-API backend using `dlopen("libva.so.2")` and
@@ -57,13 +61,30 @@
       alias VAImageFormat = LibDL::VAImageFormat
       alias VAImage = LibDL::VAImage
 
-      VA_STATUS_SUCCESS       =          0_i32
-      VA_INVALID_ID           = 0xFFFFFFFF_u32
-      VA_RT_FORMAT_YUV420     = 0x00000001_u32
-      VA_PROGRESSIVE          = 0x00000001_i32
-      VA_CONFIG_ATTRIB_RT_FMT =          0_i32
-      VA_FOURCC_NV12          = 0x3231564E_u32
-      VA_SLICE_DATA_FLAG_ALL  =       0x00_u32
+      VA_STATUS_SUCCESS                  =          0_i32
+      VA_INVALID_ID                      = 0xFFFFFFFF_u32
+      VA_RT_FORMAT_YUV420                = 0x00000001_u32
+      VA_PROGRESSIVE                     = 0x00000001_i32
+      VA_CONFIG_ATTRIB_RT_FMT            =          0_i32
+      VA_CONFIG_ATTRIB_RATE_CONTROL      =          5_i32
+      VA_CONFIG_ATTRIB_PACKED_HDRS       =         10_i32
+      VA_CONFIG_ATTRIB_HEVC_FEATURES     =         50_i32
+      VA_CONFIG_ATTRIB_AV1_EXT2          =         54_i32
+      VA_ATTRIB_NOT_SUPPORTED            = 0x80000000_u32
+      VA_RC_CBR                          = 0x00000002_u32
+      VA_RC_VBR                          = 0x00000004_u32
+      VA_RC_CQP                          = 0x00000010_u32
+      VA_ENC_PACKED_HEADER_NONE          = 0x00000000_u32
+      VA_ENC_PACKED_HEADER_SEQ           = 0x00000001_u32
+      VA_ENC_PACKED_HEADER_PIC           = 0x00000002_u32
+      VA_ENC_PACKED_HEADER_SLICE         = 0x00000004_u32
+      VA_ENC_PACKED_HEADER_RAW_DATA      = 0x00000010_u32
+      VA_ENC_PACKED_HEADER_TYPE_SEQ      =          1_u32
+      VA_ENC_PACKED_HEADER_TYPE_PIC      =          2_u32
+      VA_ENC_PACKED_HEADER_TYPE_SLICE    =          3_u32
+      VA_ENC_PACKED_HEADER_TYPE_RAW_DATA =          4_u32
+      VA_FOURCC_NV12                     = 0x3231564E_u32
+      VA_SLICE_DATA_FLAG_ALL             =       0x00_u32
 
       # VAProfile constants from <va/va.h>
       VA_PROFILE_H264_MAIN                 =  6_i32
@@ -82,11 +103,21 @@
       VA_ENTRYPOINT_ENC_SLICE_LP = 8_i32
 
       # VABufferType constants from <va/va.h>
-      VA_PICTURE_PARAMETER_BUFFER_TYPE =  0_i32
-      VA_IQ_MATRIX_BUFFER_TYPE         =  1_i32
-      VA_SLICE_PARAMETER_BUFFER_TYPE   =  4_i32
-      VA_SLICE_DATA_BUFFER_TYPE        =  5_i32
-      VA_ENC_CODED_BUFFER_TYPE         = 21_i32
+      VA_PICTURE_PARAMETER_BUFFER_TYPE       =  0_i32
+      VA_IQ_MATRIX_BUFFER_TYPE               =  1_i32
+      VA_SLICE_PARAMETER_BUFFER_TYPE         =  4_i32
+      VA_SLICE_DATA_BUFFER_TYPE              =  5_i32
+      VA_ENC_CODED_BUFFER_TYPE               = 21_i32
+      VA_ENC_SEQUENCE_PARAMETER_BUFFER_TYPE  = 22_i32
+      VA_ENC_PICTURE_PARAMETER_BUFFER_TYPE   = 23_i32
+      VA_ENC_SLICE_PARAMETER_BUFFER_TYPE     = 24_i32
+      VA_ENC_PACKED_HEADER_PARAM_BUFFER_TYPE = 25_i32
+      VA_ENC_PACKED_HEADER_DATA_BUFFER_TYPE  = 26_i32
+      VA_ENC_MISC_PARAMETER_BUFFER_TYPE      = 27_i32
+
+      VA_ENC_MISC_PARAM_TYPE_FRAME_RATE   = 0_i32
+      VA_ENC_MISC_PARAM_TYPE_RATE_CONTROL = 1_i32
+      VA_ENC_MISC_PARAM_TYPE_HRD          = 5_i32
 
       alias VAGetDisplayDRMFn = (Int32) -> Void*
       alias VAInitializeFn = (Void*, Int32*, Int32*) -> Int32
@@ -95,6 +126,7 @@
       alias VAQueryConfigProfilesFn = (Void*, Int32*, Int32*) -> Int32
       alias VAMaxNumEntrypointsFn = (Void*) -> Int32
       alias VAQueryConfigEntrypointsFn = (Void*, Int32, Int32*, Int32*) -> Int32
+      alias VAGetConfigAttributesFn = (Void*, Int32, Int32, VAConfigAttrib*, Int32) -> Int32
       alias VACreateConfigFn = (Void*, Int32, Int32, VAConfigAttrib*, Int32, UInt32*) -> Int32
       alias VADestroyConfigFn = (Void*, UInt32) -> Int32
       alias VACreateSurfacesFn = (Void*, UInt32, UInt32, UInt32, UInt32*, UInt32, Void*, UInt32) -> Int32
@@ -112,6 +144,7 @@
       alias VAQueryImageFormatsFn = (Void*, VAImageFormat*, Int32*) -> Int32
       alias VACreateImageFn = (Void*, VAImageFormat*, Int32, Int32, VAImage*) -> Int32
       alias VAGetImageFn = (Void*, UInt32, Int32, Int32, UInt32, UInt32, UInt32) -> Int32
+      alias VAPutImageFn = (Void*, UInt32, UInt32, Int32, Int32, UInt32, UInt32, Int32, Int32, UInt32, UInt32) -> Int32
       alias VADestroyImageFn = (Void*, UInt32) -> Int32
       alias VAMapBufferFn = (Void*, UInt32, Void**) -> Int32
       alias VAUnmapBufferFn = (Void*, UInt32) -> Int32
@@ -124,6 +157,7 @@
         getter va_query_config_profiles : VAQueryConfigProfilesFn
         getter va_max_num_entrypoints : VAMaxNumEntrypointsFn
         getter va_query_config_entrypoints : VAQueryConfigEntrypointsFn
+        getter va_get_config_attributes : VAGetConfigAttributesFn
         getter va_create_config : VACreateConfigFn
         getter va_destroy_config : VADestroyConfigFn
         getter va_create_surfaces : VACreateSurfacesFn
@@ -141,6 +175,7 @@
         getter va_query_image_formats : VAQueryImageFormatsFn
         getter va_create_image : VACreateImageFn
         getter va_get_image : VAGetImageFn
+        getter va_put_image : VAPutImageFn
         getter va_destroy_image : VADestroyImageFn
         getter va_map_buffer : VAMapBufferFn
         getter va_unmap_buffer : VAUnmapBufferFn
@@ -153,6 +188,7 @@
           @va_query_config_profiles,
           @va_max_num_entrypoints,
           @va_query_config_entrypoints,
+          @va_get_config_attributes,
           @va_create_config,
           @va_destroy_config,
           @va_create_surfaces,
@@ -170,6 +206,7 @@
           @va_query_image_formats,
           @va_create_image,
           @va_get_image,
+          @va_put_image,
           @va_destroy_image,
           @va_map_buffer,
           @va_unmap_buffer,
@@ -257,6 +294,22 @@
         end
       end
 
+      private def self.enc_profile_priority(profile : Int32, entrypoint : Int32) : Int32
+        base = case profile
+               when VA_PROFILE_H264_CONSTRAINED_BASELINE then 30
+               when VA_PROFILE_H264_MAIN                 then 20
+               when VA_PROFILE_H264_HIGH                 then 10
+               when VA_PROFILE_HEVC_MAIN                 then 30
+               when VA_PROFILE_HEVC_MAIN10               then 10
+               when VA_PROFILE_VP9_PROFILE0              then 30
+               when VA_PROFILE_VP9_PROFILE2              then 10
+               when VA_PROFILE_AV1_PROFILE0              then 30
+               when VA_PROFILE_AV1_PROFILE1              then 10
+               else                                           5
+               end
+        base + (entrypoint == VA_ENTRYPOINT_ENC_SLICE ? 2 : 1)
+      end
+
       private def self.load_symbols : Symbols?
         flags = LibDL::RTLD_LAZY | LibDL::RTLD_LOCAL
         va_h = LibDL.dlopen("libva.so.2", flags)
@@ -274,6 +327,7 @@
         qry_p = resolve(va_h, "vaQueryConfigProfiles", VAQueryConfigProfilesFn)
         max_e = resolve(va_h, "vaMaxNumEntrypoints", VAMaxNumEntrypointsFn)
         qry_e = resolve(va_h, "vaQueryConfigEntrypoints", VAQueryConfigEntrypointsFn)
+        get_a = resolve(va_h, "vaGetConfigAttributes", VAGetConfigAttributesFn)
         c_cfg = resolve(va_h, "vaCreateConfig", VACreateConfigFn)
         d_cfg = resolve(va_h, "vaDestroyConfig", VADestroyConfigFn)
         c_srf = resolve(va_h, "vaCreateSurfaces", VACreateSurfacesFn)
@@ -291,14 +345,15 @@
         q_fmt = resolve(va_h, "vaQueryImageFormats", VAQueryImageFormatsFn)
         c_img = resolve(va_h, "vaCreateImage", VACreateImageFn)
         g_img = resolve(va_h, "vaGetImage", VAGetImageFn)
+        p_img = resolve(va_h, "vaPutImage", VAPutImageFn)
         x_img = resolve(va_h, "vaDestroyImage", VADestroyImageFn)
         map_b = resolve(va_h, "vaMapBuffer", VAMapBufferFn)
         unm_b = resolve(va_h, "vaUnmapBuffer", VAUnmapBufferFn)
 
-        unless get_drm && init && term && max_p && qry_p && max_e && qry_e &&
+        unless get_drm && init && term && max_p && qry_p && max_e && qry_e && get_a &&
                c_cfg && d_cfg && c_srf && d_srf && c_ctx && d_ctx &&
                c_buf && d_buf && b_pic && r_pic && e_pic && sync &&
-               d_img && m_fmt && q_fmt && c_img && g_img && x_img && map_b && unm_b
+               d_img && m_fmt && q_fmt && c_img && g_img && p_img && x_img && map_b && unm_b
           LibDL.dlclose(drm_h)
           LibDL.dlclose(va_h)
           return
@@ -307,10 +362,10 @@
         @@libva_handle = va_h
         @@libva_drm_handle = drm_h
         Symbols.new(
-          get_drm, init, term, max_p, qry_p, max_e, qry_e,
+          get_drm, init, term, max_p, qry_p, max_e, qry_e, get_a,
           c_cfg, d_cfg, c_srf, d_srf, c_ctx, d_ctx,
           c_buf, d_buf, b_pic, r_pic, e_pic, sync,
-          d_img, m_fmt, q_fmt, c_img, g_img, x_img, map_b, unm_b,
+          d_img, m_fmt, q_fmt, c_img, g_img, p_img, x_img, map_b, unm_b,
         )
       end
 
@@ -375,7 +430,10 @@
                       end
                     elsif ep == VA_ENTRYPOINT_ENC_SLICE || ep == VA_ENTRYPOINT_ENC_SLICE_LP
                       encode_codecs.add(codec)
-                      encode_profiles[codec] ||= {profile, ep}
+                      prev_enc = encode_profiles[codec]?
+                      if prev_enc.nil? || enc_profile_priority(profile, ep) > enc_profile_priority(prev_enc[0], prev_enc[1])
+                        encode_profiles[codec] = {profile, ep}
+                      end
                     end
                   end
                 end
@@ -448,8 +506,15 @@
     end
 
     def self.encode_supported?(codec : String) : Bool
-      # VA-API encode submission is not yet implemented, so honestly report false.
-      false
+      probe = VAAPI.probe
+      return false unless probe.available?
+      norm = VAAPI.normalize_codec(codec)
+      case norm
+      when "avc1", "hvc1", "vp09", "av01"
+        probe.encode_profiles.has_key?(norm)
+      else
+        false
+      end
     end
 
     # Linux VA-API hardware video decoder managing DRM render-node display,
@@ -1284,14 +1349,28 @@
       getter codec : String
       getter avcc_config : Bytes = Bytes.empty
       getter hvcc_config : Bytes = Bytes.empty
+      getter av1c_config : Bytes = Bytes.empty
       getter? closed : Bool = false
 
+      @norm_codec : String
       @syms : VAAPI::Symbols
       @fd : Int32 = -1
       @display : Void* = Pointer(Void).null
       @config_id : UInt32 = VAAPI::VA_INVALID_ID
       @context_id : UInt32 = VAAPI::VA_INVALID_ID
       @surfaces : Array(UInt32) = [] of UInt32
+      @coded_buf : UInt32 = VAAPI::VA_INVALID_ID
+      @aligned_width : Int32 = 0
+      @aligned_height : Int32 = 0
+      @rc_mode : UInt32 = VAAPI::VA_RC_CQP
+      @packed_headers : UInt32 = VAAPI::VA_ENC_PACKED_HEADER_NONE
+      @nv12_format : VAAPI::VAImageFormat? = nil
+      @upload_image : VAAPI::VAImage = VAAPI::VAImage.new
+      @has_upload_image : Bool = false
+      @h264_enc : VAAPI::H264EncoderState? = nil
+      @hevc_enc : VAAPI::HEVCEncoderState? = nil
+      @vp9_enc : VAAPI::VP9EncoderState? = nil
+      @av1_enc : VAAPI::AV1EncoderState? = nil
 
       def initialize(@width : Int32, @height : Int32, *, @fps : Int32 = 30, @bitrate : Int32 = 2_000_000, @codec : String = "avc1")
         raise ArgumentError.new("Video dimensions must be positive") unless @width > 0 && @height > 0
@@ -1305,11 +1384,12 @@
 
         norm = VAAPI.normalize_codec(@codec)
         profile_ep = norm ? probe.encode_profiles[norm]? : nil
-        unless profile_ep
+        unless norm && profile_ep && Kino::HW.encode_supported?(@codec)
           raise Error.new("VA-API hardware encoding is not supported for codec '#{@codec}'")
         end
         profile, entrypoint = profile_ep
 
+        @norm_codec = norm
         @syms = syms
         @fd = LibC.open(dev_path, LibC::O_RDWR | LibC::O_CLOEXEC)
         raise Error.new("Failed to open VA-API DRM device #{dev_path}") if @fd < 0
@@ -1328,59 +1408,85 @@
           raise Error.new("vaInitialize failed for #{dev_path}")
         end
 
-        attrib = VAAPI::VAConfigAttrib.new(type: VAAPI::VA_CONFIG_ATTRIB_RT_FMT, value: VAAPI::VA_RT_FORMAT_YUV420)
-        cfg_id = VAAPI::VA_INVALID_ID
-        rc = @syms.va_create_config.call(@display, profile, entrypoint, pointerof(attrib), 1_i32, pointerof(cfg_id))
-        unless rc == VAAPI::VA_STATUS_SUCCESS
-          close
-          raise Error.new("vaCreateConfig failed for encoder codec '#{@codec}' (#{rc})")
-        end
-        @config_id = cfg_id
+        begin
+          case @norm_codec
+          when "vp09", "av01"
+            @aligned_width = (@width + 63) & ~63
+            @aligned_height = (@height + 63) & ~63
+          when "hvc1"
+            @aligned_width = Math.max(128, (@width + 15) & ~15)
+            @aligned_height = Math.max(128, (@height + 15) & ~15)
+          else
+            @aligned_width = (@width + 15) & ~15
+            @aligned_height = (@height + 15) & ~15
+          end
 
-        surfs = Slice(UInt32).new(2, VAAPI::VA_INVALID_ID)
-        rc = @syms.va_create_surfaces.call(
-          @display,
-          VAAPI::VA_RT_FORMAT_YUV420,
-          @width.to_u32,
-          @height.to_u32,
-          surfs.to_unsafe,
-          surfs.size.to_u32,
-          Pointer(Void).null,
-          0_u32,
-        )
-        unless rc == VAAPI::VA_STATUS_SUCCESS
-          close
-          raise Error.new("vaCreateSurfaces failed (#{rc})")
-        end
-        @surfaces = surfs.to_a
+          query_nv12_format!
+          configure_encoder_config!(profile, entrypoint)
+          allocate_encoder_resources!
 
-        ctx_id = VAAPI::VA_INVALID_ID
-        rc = @syms.va_create_context.call(
-          @display,
-          @config_id,
-          @width,
-          @height,
-          VAAPI::VA_PROGRESSIVE,
-          @surfaces.to_unsafe,
-          @surfaces.size,
-          pointerof(ctx_id),
-        )
-        unless rc == VAAPI::VA_STATUS_SUCCESS
+          case @norm_codec
+          when "avc1"
+            enc = VAAPI::H264EncoderState.new(@width, @height, @fps, @bitrate, profile)
+            @avcc_config = enc.avcc_config
+            @h264_enc = enc
+          when "hvc1"
+            hevc_feat = query_config_attrib(profile, entrypoint, VAAPI::VA_CONFIG_ATTRIB_HEVC_FEATURES)
+            amp = hevc_feat == VAAPI::VA_ATTRIB_NOT_SUPPORTED ? false : (((hevc_feat >> 4) & 3_u32) != 0_u32)
+            sis = hevc_feat == VAAPI::VA_ATTRIB_NOT_SUPPORTED ? false : (((hevc_feat >> 12) & 3_u32) != 0_u32)
+            enc = VAAPI::HEVCEncoderState.new(@width, @height, @fps, @bitrate, amp_enabled: amp, strong_intra_smoothing: sis)
+            @hvcc_config = enc.hvcc_config
+            @hevc_enc = enc
+          when "vp09"
+            @vp9_enc = VAAPI::VP9EncoderState.new(@width, @height, @fps, @bitrate)
+          when "av01"
+            ext2 = query_config_attrib(profile, entrypoint, VAAPI::VA_CONFIG_ATTRIB_AV1_EXT2)
+            obu_sz_m1 = ext2 == VAAPI::VA_ATTRIB_NOT_SUPPORTED ? 3 : ((ext2 >> 2) & 0x3_u32).to_i32
+            tx_sup = ext2 == VAAPI::VA_ATTRIB_NOT_SUPPORTED ? 4 : ((ext2 >> 4) & 0x7_u32).to_i32
+            enc = VAAPI::AV1EncoderState.new(
+              @width, @height, @fps, @bitrate,
+              obu_size_bytes_minus1: obu_sz_m1,
+              tx_mode_support: tx_sup,
+              use_cqp: @rc_mode == VAAPI::VA_RC_CQP,
+            )
+            @av1c_config = enc.av1c_config
+            @av1_enc = enc
+          end
+        rescue ex
           close
-          raise Error.new("vaCreateContext failed (#{rc})")
+          raise ex
         end
-        @context_id = ctx_id
       end
 
       def encode_frame(frame : Kino::Video::Frame) : Array(EncodedSample)
         raise Error.new("VideoEncoder is closed") if @closed
-        raise Error.new("VA-API hardware encoding submission for '#{@codec}' is not yet implemented; falling back to software")
+
+        case @norm_codec
+        when "avc1"
+          encode_h264_frame(frame)
+        when "hvc1"
+          encode_hevc_frame(frame)
+        when "vp09"
+          encode_vp9_frame(frame)
+        when "av01"
+          encode_av1_frame(frame)
+        else
+          raise Error.new("VA-API hardware encoding for '#{@codec}' is not implemented")
+        end
       end
 
       def close : Nil
         return if @closed
         @closed = true
         unless @display.null?
+          if @has_upload_image
+            @syms.va_destroy_image.call(@display, @upload_image.image_id)
+            @has_upload_image = false
+          end
+          if @coded_buf != VAAPI::VA_INVALID_ID
+            @syms.va_destroy_buffer.call(@display, @coded_buf)
+            @coded_buf = VAAPI::VA_INVALID_ID
+          end
           if @context_id != VAAPI::VA_INVALID_ID
             @syms.va_destroy_context.call(@display, @context_id)
             @context_id = VAAPI::VA_INVALID_ID
@@ -1404,6 +1510,444 @@
 
       def finalize
         close
+      end
+
+      private def query_config_attrib(profile : Int32, entrypoint : Int32, attrib_type : Int32) : UInt32
+        attr = VAAPI::VAConfigAttrib.new(type: attrib_type, value: VAAPI::VA_ATTRIB_NOT_SUPPORTED)
+        if @syms.va_get_config_attributes.call(@display, profile, entrypoint, pointerof(attr), 1) == VAAPI::VA_STATUS_SUCCESS
+          attr.value
+        else
+          VAAPI::VA_ATTRIB_NOT_SUPPORTED
+        end
+      end
+
+      private def configure_encoder_config!(profile : Int32, entrypoint : Int32) : Nil
+        query_attrs = StaticArray[
+          VAAPI::VAConfigAttrib.new(type: VAAPI::VA_CONFIG_ATTRIB_RATE_CONTROL, value: 0_u32),
+          VAAPI::VAConfigAttrib.new(type: VAAPI::VA_CONFIG_ATTRIB_PACKED_HDRS, value: 0_u32),
+        ]
+        rc_avail = 0_u32
+        packed_avail = 0_u32
+        if @syms.va_get_config_attributes.call(@display, profile, entrypoint, query_attrs.to_unsafe, 2) == VAAPI::VA_STATUS_SUCCESS
+          rc_avail = query_attrs[0].value
+          packed_avail = query_attrs[1].value
+        end
+
+        @rc_mode = if (rc_avail & VAAPI::VA_RC_CBR) != 0_u32
+                     VAAPI::VA_RC_CBR
+                   elsif (rc_avail & VAAPI::VA_RC_VBR) != 0_u32
+                     VAAPI::VA_RC_VBR
+                   else
+                     VAAPI::VA_RC_CQP
+                   end
+
+        want_packed = case @norm_codec
+                      when "avc1", "av01"
+                        packed_avail & (VAAPI::VA_ENC_PACKED_HEADER_SEQ | VAAPI::VA_ENC_PACKED_HEADER_PIC)
+                      when "hvc1"
+                        packed_avail & (VAAPI::VA_ENC_PACKED_HEADER_SEQ | VAAPI::VA_ENC_PACKED_HEADER_SLICE)
+                      else
+                        VAAPI::VA_ENC_PACKED_HEADER_NONE
+                      end
+        @packed_headers = want_packed
+
+        attribs = StaticArray[
+          VAAPI::VAConfigAttrib.new(type: VAAPI::VA_CONFIG_ATTRIB_RT_FMT, value: VAAPI::VA_RT_FORMAT_YUV420),
+          VAAPI::VAConfigAttrib.new(type: VAAPI::VA_CONFIG_ATTRIB_RATE_CONTROL, value: @rc_mode),
+          VAAPI::VAConfigAttrib.new(type: VAAPI::VA_CONFIG_ATTRIB_PACKED_HDRS, value: @packed_headers),
+        ]
+        cfg_id = VAAPI::VA_INVALID_ID
+        rc = @syms.va_create_config.call(@display, profile, entrypoint, attribs.to_unsafe, 3_i32, pointerof(cfg_id))
+        unless rc == VAAPI::VA_STATUS_SUCCESS
+          raise Error.new("vaCreateConfig failed for encoder codec '#{@codec}' (#{rc})")
+        end
+        @config_id = cfg_id
+      end
+
+      private def allocate_encoder_resources! : Nil
+        # Surface 0 = input frame surface, Surfaces 1..2 = reconstructed reference surfaces
+        surfs = Slice(UInt32).new(3, VAAPI::VA_INVALID_ID)
+        rc = @syms.va_create_surfaces.call(
+          @display,
+          VAAPI::VA_RT_FORMAT_YUV420,
+          @aligned_width.to_u32,
+          @aligned_height.to_u32,
+          surfs.to_unsafe,
+          surfs.size.to_u32,
+          Pointer(Void).null,
+          0_u32,
+        )
+        raise Error.new("vaCreateSurfaces failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+        @surfaces = surfs.to_a
+
+        ctx_id = VAAPI::VA_INVALID_ID
+        rc = @syms.va_create_context.call(
+          @display,
+          @config_id,
+          @aligned_width,
+          @aligned_height,
+          VAAPI::VA_PROGRESSIVE,
+          @surfaces.to_unsafe,
+          @surfaces.size,
+          pointerof(ctx_id),
+        )
+        raise Error.new("vaCreateContext failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+        @context_id = ctx_id
+
+        coded_size = Math.max(512 * 1024, @aligned_width * @aligned_height * 2).to_u32
+        cb_id = VAAPI::VA_INVALID_ID
+        rc = @syms.va_create_buffer.call(
+          @display,
+          @context_id,
+          VAAPI::VA_ENC_CODED_BUFFER_TYPE,
+          coded_size,
+          1_u32,
+          Pointer(Void).null,
+          pointerof(cb_id),
+        )
+        raise Error.new("vaCreateBuffer(VAEncCodedBufferType) failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+        @coded_buf = cb_id
+
+        fmt = @nv12_format || raise Error.new("VA-API driver does not support NV12 image upload")
+        img = VAAPI::VAImage.new
+        rc = @syms.va_create_image.call(@display, pointerof(fmt), @aligned_width, @aligned_height, pointerof(img))
+        raise Error.new("vaCreateImage(NV12, #{@aligned_width}x#{@aligned_height}) failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+        @upload_image = img
+        @has_upload_image = true
+      end
+
+      private def query_nv12_format! : Nil
+        max_fmts = @syms.va_max_num_image_formats.call(@display)
+        return if max_fmts <= 0
+        fmts = Slice.new(max_fmts) { VAAPI::VAImageFormat.new }
+        num_fmts = 0_i32
+        return unless @syms.va_query_image_formats.call(@display, fmts.to_unsafe, pointerof(num_fmts)) == VAAPI::VA_STATUS_SUCCESS
+        num_fmts.times do |i|
+          if fmts[i].fourcc == VAAPI::VA_FOURCC_NV12
+            @nv12_format = fmts[i]
+            return
+          end
+        end
+      end
+
+      private def upload_frame_to_surface!(frame : Kino::Video::Frame, surface_id : UInt32) : Nil
+        y_tight = Bytes.new(@width * @height)
+        uv_w = (@width + 1) // 2
+        uv_h = (@height + 1) // 2
+        uv_row_bytes = uv_w * 2
+        uv_tight = Bytes.new(uv_row_bytes * uv_h)
+        frame.to_nv12(y_tight, uv_tight)
+
+        ptr = Pointer(Void).null
+        rc = @syms.va_map_buffer.call(@display, @upload_image.buf, pointerof(ptr))
+        raise Error.new("vaMapBuffer(upload) failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+
+        begin
+          base = ptr.as(UInt8*)
+          y_pitch = @upload_image.pitches[0].to_i32
+          y_off = @upload_image.offsets[0].to_i32
+          uv_pitch = @upload_image.pitches[1].to_i32
+          uv_off = @upload_image.offsets[1].to_i32
+
+          @height.times do |row|
+            dst = base + y_off + row * y_pitch
+            Slice.new(dst, @width).copy_from(y_tight[row * @width, @width])
+            if @aligned_width > @width
+              edge = y_tight[row * @width + @width - 1]
+              (@width...@aligned_width).each { |c| dst[c] = edge }
+            end
+          end
+          if @aligned_height > @height
+            last_row = base + y_off + (@height - 1) * y_pitch
+            (@height...@aligned_height).each do |row|
+              Slice.new(base + y_off + row * y_pitch, @aligned_width).copy_from(last_row, @aligned_width)
+            end
+          end
+
+          aligned_uv_h = @aligned_height // 2
+          uv_h.times do |row|
+            dst = base + uv_off + row * uv_pitch
+            Slice.new(dst, uv_row_bytes).copy_from(uv_tight[row * uv_row_bytes, uv_row_bytes])
+            if @aligned_width > uv_row_bytes
+              eu = uv_tight[row * uv_row_bytes + uv_row_bytes - 2]
+              ev = uv_tight[row * uv_row_bytes + uv_row_bytes - 1]
+              c = uv_row_bytes
+              while c + 1 < @aligned_width
+                dst[c] = eu
+                dst[c + 1] = ev
+                c += 2
+              end
+            end
+          end
+          if aligned_uv_h > uv_h
+            last_uv = base + uv_off + (uv_h - 1) * uv_pitch
+            (uv_h...aligned_uv_h).each do |row|
+              Slice.new(base + uv_off + row * uv_pitch, @aligned_width).copy_from(last_uv, @aligned_width)
+            end
+          end
+        ensure
+          @syms.va_unmap_buffer.call(@display, @upload_image.buf)
+        end
+
+        rc = @syms.va_put_image.call(
+          @display,
+          surface_id,
+          @upload_image.image_id,
+          0, 0, @aligned_width.to_u32, @aligned_height.to_u32,
+          0, 0, @aligned_width.to_u32, @aligned_height.to_u32,
+        )
+        raise Error.new("vaPutImage failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+      end
+
+      private def create_enc_buf!(buf_type : Int32, size : UInt32, data : Void*) : UInt32
+        buf_id = VAAPI::VA_INVALID_ID
+        rc = @syms.va_create_buffer.call(@display, @context_id, buf_type, size, 1_u32, data, pointerof(buf_id))
+        raise Error.new("vaCreateBuffer(enc type=#{buf_type}, size=#{size}) failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+        buf_id
+      end
+
+      private def add_packed_header!(buf_ids : Array(UInt32), header_type : UInt32, bytes : Bytes, *, has_emulation_bytes : UInt8 = 1_u8, bit_length : UInt32? = nil) : Nil
+        p = VAAPI::LibEnc::VAEncPackedHeaderParameterBuffer.new
+        p.type = header_type
+        p.bit_length = bit_length || (bytes.size * 8).to_u32
+        p.has_emulation_bytes = has_emulation_bytes
+        buf_ids << create_enc_buf!(VAAPI::VA_ENC_PACKED_HEADER_PARAM_BUFFER_TYPE, sizeof(VAAPI::LibEnc::VAEncPackedHeaderParameterBuffer).to_u32, pointerof(p).as(Void*))
+        buf_ids << create_enc_buf!(VAAPI::VA_ENC_PACKED_HEADER_DATA_BUFFER_TYPE, bytes.size.to_u32, bytes.to_unsafe.as(Void*))
+      end
+
+      private def add_rc_misc_buffers!(buf_ids : Array(UInt32)) : Nil
+        fr = VAAPI::LibEnc::VAEncMiscFrameRateBuf.new
+        fr.type = VAAPI::VA_ENC_MISC_PARAM_TYPE_FRAME_RATE
+        fr.fr.framerate = (1_u32 << 16) | (@fps.to_u32 & 0xFFFF_u32)
+        buf_ids << create_enc_buf!(VAAPI::VA_ENC_MISC_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibEnc::VAEncMiscFrameRateBuf).to_u32, pointerof(fr).as(Void*))
+
+        if @rc_mode == VAAPI::VA_RC_CBR || @rc_mode == VAAPI::VA_RC_VBR
+          is_qindex = @norm_codec == "vp09" || @norm_codec == "av01"
+          rc_buf = VAAPI::LibEnc::VAEncMiscRateControlBuf.new
+          rc_buf.type = VAAPI::VA_ENC_MISC_PARAM_TYPE_RATE_CONTROL
+          rc_buf.rc.bits_per_second = @bitrate.to_u32
+          rc_buf.rc.target_percentage = @rc_mode == VAAPI::VA_RC_CBR ? 100_u32 : 85_u32
+          rc_buf.rc.window_size = 1000_u32
+          rc_buf.rc.initial_qp = is_qindex ? 60_u32 : 20_u32
+          rc_buf.rc.min_qp = is_qindex ? 12_u32 : 8_u32
+          rc_buf.rc.max_qp = is_qindex ? 220_u32 : 48_u32
+          buf_ids << create_enc_buf!(VAAPI::VA_ENC_MISC_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibEnc::VAEncMiscRateControlBuf).to_u32, pointerof(rc_buf).as(Void*))
+
+          hrd = VAAPI::LibEnc::VAEncMiscHRDBuf.new
+          hrd.type = VAAPI::VA_ENC_MISC_PARAM_TYPE_HRD
+          hrd.hrd.buffer_size = (@bitrate * 2).to_u32
+          hrd.hrd.initial_buffer_fullness = @bitrate.to_u32
+          buf_ids << create_enc_buf!(VAAPI::VA_ENC_MISC_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibEnc::VAEncMiscHRDBuf).to_u32, pointerof(hrd).as(Void*))
+        end
+      end
+
+      private def submit_enc_picture!(input_surface : UInt32, buf_ids : Array(UInt32)) : Nil
+        rc = @syms.va_begin_picture.call(@display, @context_id, input_surface)
+        raise Error.new("vaBeginPicture(enc) failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+
+        rc = @syms.va_render_picture.call(@display, @context_id, buf_ids.to_unsafe, buf_ids.size)
+        unless rc == VAAPI::VA_STATUS_SUCCESS
+          @syms.va_end_picture.call(@display, @context_id)
+          raise Error.new("vaRenderPicture(enc) failed (#{rc})")
+        end
+
+        rc = @syms.va_end_picture.call(@display, @context_id)
+        raise Error.new("vaEndPicture(enc) failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+
+        rc = @syms.va_sync_surface.call(@display, input_surface)
+        raise Error.new("vaSyncSurface(enc) failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+      end
+
+      private def read_coded_buffer : Bytes
+        ptr = Pointer(Void).null
+        rc = @syms.va_map_buffer.call(@display, @coded_buf, pointerof(ptr))
+        raise Error.new("vaMapBuffer(coded_buf) failed (#{rc})") unless rc == VAAPI::VA_STATUS_SUCCESS
+
+        begin
+          io = IO::Memory.new
+          seg = ptr.as(VAAPI::LibEnc::VACodedBufferSegment*)
+          while !seg.null?
+            s = seg.value
+            if s.size > 0 && !s.buf.null?
+              io.write(Slice.new(s.buf, s.size.to_i32))
+            end
+            seg = s.next
+          end
+          io.to_slice
+        ensure
+          @syms.va_unmap_buffer.call(@display, @coded_buf)
+        end
+      end
+
+      private def encode_h264_frame(frame : Kino::Video::Frame) : Array(EncodedSample)
+        enc = @h264_enc || raise Error.new("H.264 encoder state not initialized")
+        input_surface = @surfaces[0]
+        recon_surfaces = [@surfaces[1], @surfaces[2]]
+
+        upload_frame_to_surface!(frame, input_surface)
+
+        is_idr, seq, pic, slice = enc.next_frame_params(recon_surfaces, @coded_buf)
+
+        buf_ids = Array(UInt32).new(12)
+        begin
+          if is_idr
+            buf_ids << create_enc_buf!(VAAPI::VA_ENC_SEQUENCE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibEnc::VAEncSequenceParameterBufferH264).to_u32, pointerof(seq).as(Void*))
+            add_rc_misc_buffers!(buf_ids)
+            if (@packed_headers & VAAPI::VA_ENC_PACKED_HEADER_SEQ) != 0_u32
+              add_packed_header!(buf_ids, VAAPI::VA_ENC_PACKED_HEADER_SEQ, enc.sps_annex_b)
+            end
+            if (@packed_headers & VAAPI::VA_ENC_PACKED_HEADER_PIC) != 0_u32
+              add_packed_header!(buf_ids, VAAPI::VA_ENC_PACKED_HEADER_PIC, enc.pps_annex_b)
+            end
+          end
+
+          buf_ids << create_enc_buf!(VAAPI::VA_ENC_PICTURE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibEnc::VAEncPictureParameterBufferH264).to_u32, pointerof(pic).as(Void*))
+          buf_ids << create_enc_buf!(VAAPI::VA_ENC_SLICE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibEnc::VAEncSliceParameterBufferH264).to_u32, pointerof(slice).as(Void*))
+
+          submit_enc_picture!(input_surface, buf_ids)
+        ensure
+          buf_ids.reverse_each { |bid| @syms.va_destroy_buffer.call(@display, bid) }
+        end
+
+        raw_annex_b = read_coded_buffer
+        return [] of EncodedSample if raw_annex_b.empty?
+
+        nals = AnnexB.split_nals(raw_annex_b)
+        return [] of EncodedSample if nals.empty?
+
+        # Filter out SPS/PPS from AVCC sample payload if already captured in @avcc_config
+        # (matching VideoToolbox AVCC sample format where samples carry VCL NALs).
+        sps_seen : Bytes? = nil
+        pps_seen : Bytes? = nil
+        vcl_nals = [] of Bytes
+        nals.each do |nal|
+          next if nal.empty?
+          nt = nal[0] & 0x1F_u8
+          case nt
+          when 7_u8 then sps_seen = nal
+          when 8_u8 then pps_seen = nal
+          when 1_u8, 5_u8
+            vcl_nals << nal
+          end
+        end
+        if (s = sps_seen) && (p = pps_seen)
+          @avcc_config = AnnexB.build_avcc(s, p)
+        end
+        return [] of EncodedSample if vcl_nals.empty?
+
+        [EncodedSample.new(AnnexB.pack_avcc(vcl_nals), is_idr)]
+      end
+
+      private def encode_hevc_frame(frame : Kino::Video::Frame) : Array(EncodedSample)
+        enc = @hevc_enc || raise Error.new("HEVC encoder state not initialized")
+        input_surface = @surfaces[0]
+        recon_surfaces = [@surfaces[1], @surfaces[2]]
+
+        upload_frame_to_surface!(frame, input_surface)
+
+        is_idr, seq, pic, slice, slice_hdr = enc.next_frame_params(recon_surfaces, @coded_buf)
+
+        buf_ids = Array(UInt32).new(14)
+        begin
+          if is_idr
+            buf_ids << create_enc_buf!(VAAPI::VA_ENC_SEQUENCE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibEncHEVC::VAEncSequenceParameterBufferHEVC).to_u32, pointerof(seq).as(Void*))
+            add_rc_misc_buffers!(buf_ids)
+            if (@packed_headers & VAAPI::VA_ENC_PACKED_HEADER_SEQ) != 0_u32
+              add_packed_header!(buf_ids, VAAPI::VA_ENC_PACKED_HEADER_TYPE_SEQ, enc.vps_sps_pps_annex_b)
+            end
+          end
+
+          buf_ids << create_enc_buf!(VAAPI::VA_ENC_PICTURE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibEncHEVC::VAEncPictureParameterBufferHEVC).to_u32, pointerof(pic).as(Void*))
+          if (@packed_headers & VAAPI::VA_ENC_PACKED_HEADER_SLICE) != 0_u32
+            add_packed_header!(buf_ids, VAAPI::VA_ENC_PACKED_HEADER_TYPE_SLICE, slice_hdr)
+          end
+          buf_ids << create_enc_buf!(VAAPI::VA_ENC_SLICE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibEncHEVC::VAEncSliceParameterBufferHEVC).to_u32, pointerof(slice).as(Void*))
+
+          submit_enc_picture!(input_surface, buf_ids)
+        ensure
+          buf_ids.reverse_each { |bid| @syms.va_destroy_buffer.call(@display, bid) }
+        end
+
+        raw_annex_b = read_coded_buffer
+        return [] of EncodedSample if raw_annex_b.empty?
+
+        nals = AnnexB.split_nals(raw_annex_b)
+        return [] of EncodedSample if nals.empty?
+
+        vcl_nals = [] of Bytes
+        nals.each do |nal|
+          next if nal.size < 2
+          nt = ((nal[0] >> 1) & 0x3F_u8).to_i32
+          vcl_nals << nal if nt <= 21
+        end
+        return [] of EncodedSample if vcl_nals.empty?
+
+        [EncodedSample.new(AnnexB.pack_avcc(vcl_nals), is_idr)]
+      end
+
+      private def encode_vp9_frame(frame : Kino::Video::Frame) : Array(EncodedSample)
+        enc = @vp9_enc || raise Error.new("VP9 encoder state not initialized")
+        input_surface = @surfaces[0]
+        recon_surfaces = [@surfaces[1], @surfaces[2]]
+
+        upload_frame_to_surface!(frame, input_surface)
+
+        is_kf, seq, pic = enc.next_frame_params(recon_surfaces, @coded_buf)
+
+        buf_ids = Array(UInt32).new(8)
+        begin
+          if is_kf
+            buf_ids << create_enc_buf!(VAAPI::VA_ENC_SEQUENCE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibEncVP9::VAEncSequenceParameterBufferVP9).to_u32, pointerof(seq).as(Void*))
+            add_rc_misc_buffers!(buf_ids)
+          end
+
+          buf_ids << create_enc_buf!(VAAPI::VA_ENC_PICTURE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibEncVP9::VAEncPictureParameterBufferVP9).to_u32, pointerof(pic).as(Void*))
+
+          submit_enc_picture!(input_surface, buf_ids)
+        ensure
+          buf_ids.reverse_each { |bid| @syms.va_destroy_buffer.call(@display, bid) }
+        end
+
+        raw_vp9 = read_coded_buffer
+        return [] of EncodedSample if raw_vp9.empty?
+
+        [EncodedSample.new(raw_vp9, is_kf)]
+      end
+
+      private def encode_av1_frame(frame : Kino::Video::Frame) : Array(EncodedSample)
+        enc = @av1_enc || raise Error.new("AV1 encoder state not initialized")
+        input_surface = @surfaces[0]
+        recon_surfaces = [@surfaces[1], @surfaces[2]]
+
+        upload_frame_to_surface!(frame, input_surface)
+
+        is_kf, seq, pic, tg, fh_obu, fh_bit_len = enc.next_frame_params(recon_surfaces, @coded_buf)
+
+        buf_ids = Array(UInt32).new(14)
+        begin
+          if is_kf
+            buf_ids << create_enc_buf!(VAAPI::VA_ENC_SEQUENCE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibEncAV1::VAEncSequenceParameterBufferAV1).to_u32, pointerof(seq).as(Void*))
+            add_rc_misc_buffers!(buf_ids)
+            if (@packed_headers & VAAPI::VA_ENC_PACKED_HEADER_SEQ) != 0_u32
+              add_packed_header!(buf_ids, VAAPI::VA_ENC_PACKED_HEADER_TYPE_SEQ, enc.seq_header_obu, has_emulation_bytes: 0_u8)
+            end
+          end
+
+          buf_ids << create_enc_buf!(VAAPI::VA_ENC_PICTURE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibEncAV1::VAEncPictureParameterBufferAV1).to_u32, pointerof(pic).as(Void*))
+          if (@packed_headers & VAAPI::VA_ENC_PACKED_HEADER_PIC) != 0_u32
+            add_packed_header!(buf_ids, VAAPI::VA_ENC_PACKED_HEADER_TYPE_PIC, fh_obu, has_emulation_bytes: 0_u8, bit_length: fh_bit_len)
+          end
+          buf_ids << create_enc_buf!(VAAPI::VA_ENC_SLICE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibEncAV1::VAEncTileGroupBufferAV1).to_u32, pointerof(tg).as(Void*))
+
+          submit_enc_picture!(input_surface, buf_ids)
+        ensure
+          buf_ids.reverse_each { |bid| @syms.va_destroy_buffer.call(@display, bid) }
+        end
+
+        raw_av1 = read_coded_buffer
+        return [] of EncodedSample if raw_av1.empty?
+
+        [EncodedSample.new(raw_av1, is_kf)]
       end
     end
   end

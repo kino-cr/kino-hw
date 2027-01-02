@@ -809,6 +809,7 @@
       getter codec : String
       getter avcc_config : Bytes = Bytes.empty
       getter hvcc_config : Bytes = Bytes.empty
+      getter av1c_config : Bytes = Bytes.empty
       getter? closed : Bool = false
 
       @session : LibVideoToolbox::VTCompressionSessionRef = Pointer(Void).null

@@ -191,8 +191,14 @@ describe Kino::HW do
       Kino::HW.decode_supported?("hvc1").should eq(expected_hevc)
       Kino::HW.decode_supported?("vp09").should eq(expected_vp9)
       Kino::HW.decode_supported?("av01").should eq(expected_av1)
-      %w[avc1 avc3 hvc1 hev1 vp09 vp9 av01 av1 apch].each do |codec|
-        Kino::HW.encode_supported?(codec).should be_false
+      Kino::HW.encode_supported?("apch").should be_false
+      Kino::HW.encode_supported?("avc1").should eq(Kino::HW.encode_supported?("avc3"))
+      Kino::HW.encode_supported?("hvc1").should eq(Kino::HW.encode_supported?("hev1"))
+      Kino::HW.encode_supported?("vp09").should eq(Kino::HW.encode_supported?("vp9"))
+      Kino::HW.encode_supported?("av01").should eq(Kino::HW.encode_supported?("av1"))
+      %w[avc1 hvc1 vp09 av01].each do |codec|
+        expected_enc = probe.available? && probe.encode_profiles.has_key?(codec)
+        Kino::HW.encode_supported?(codec).should eq(expected_enc)
       end
     {% else %}
       # Fallback backend does not implement hardware decode/encode, so it must
@@ -748,6 +754,22 @@ describe Kino::HW do
       sizeof(Kino::HW::VAAPI::LibAV1::VAWarpedMotionParamsAV1).should eq(56)
       sizeof(Kino::HW::VAAPI::LibAV1::VADecPictureParameterBufferAV1).should eq(1160)
       sizeof(Kino::HW::VAAPI::LibAV1::VASliceParameterBufferAV1).should eq(40)
+      sizeof(Kino::HW::VAAPI::LibEnc::VACodedBufferSegment).should eq(48)
+      sizeof(Kino::HW::VAAPI::LibEnc::VAEncPackedHeaderParameterBuffer).should eq(28)
+      sizeof(Kino::HW::VAAPI::LibEnc::VAEncMiscParameterRateControl).should eq(60)
+      sizeof(Kino::HW::VAAPI::LibEnc::VAEncMiscParameterFrameRate).should eq(24)
+      sizeof(Kino::HW::VAAPI::LibEnc::VAEncMiscParameterHRD).should eq(24)
+      sizeof(Kino::HW::VAAPI::LibEnc::VAEncSequenceParameterBufferH264).should eq(1132)
+      sizeof(Kino::HW::VAAPI::LibEnc::VAEncPictureParameterBufferH264).should eq(648)
+      sizeof(Kino::HW::VAAPI::LibEnc::VAEncSliceParameterBufferH264).should eq(3140)
+      sizeof(Kino::HW::VAAPI::LibEncHEVC::VAEncSequenceParameterBufferHEVC).should eq(116)
+      sizeof(Kino::HW::VAAPI::LibEncHEVC::VAEncPictureParameterBufferHEVC).should eq(576)
+      sizeof(Kino::HW::VAAPI::LibEncHEVC::VAEncSliceParameterBufferHEVC).should eq(1076)
+      sizeof(Kino::HW::VAAPI::LibEncVP9::VAEncSequenceParameterBufferVP9).should eq(44)
+      sizeof(Kino::HW::VAAPI::LibEncVP9::VAEncPictureParameterBufferVP9).should eq(132)
+      sizeof(Kino::HW::VAAPI::LibEncAV1::VAEncSequenceParameterBufferAV1).should eq(88)
+      sizeof(Kino::HW::VAAPI::LibEncAV1::VAEncPictureParameterBufferAV1).should eq(1032)
+      sizeof(Kino::HW::VAAPI::LibEncAV1::VAEncTileGroupBufferAV1).should eq(20)
 
       # Synthesize a High-profile 320x240 SPS (profile_idc=100, POC type 0, max_ref=4)
       # and CABAC+8x8dct PPS, plus IDR, P, and B slices to verify DPB + RefPicList0/1.
@@ -803,7 +825,139 @@ describe Kino::HW do
       ctx.commit_picture(prep2, s2)
       ctx.dpb.size.should eq(2) # non-ref B does not enter DPB
     end
+
+    it "round-trips hardware HEVC, VP9, and AV1 encode and decode (including multi-GOP and odd-16 sizes)" do
+      ffmpeg = Process.find_executable("ffmpeg")
+
+      %w[avc1 hvc1 vp09 av01].each do |codec|
+        next unless Kino::HW.available? && Kino::HW.encode_supported?(codec) && Kino::HW.decode_supported?(codec)
+
+        [{128, 96}, {322, 242}].each do |width, height|
+          # 10 frames at fps=5 exercises two full GOPs (IDR/keyframe at frame 0 and frame 5).
+          src_frames = Array(Bytes).new(10) { |idx| make_gradient_rgba(width, height, idx * 12) }
+
+          samples = [] of Kino::HW::VideoEncoder::EncodedSample
+          cfg = Bytes.empty
+          enc = Kino::HW::VideoEncoder.new(width, height, fps: 5, bitrate: 1_500_000, codec: codec)
+          begin
+            src_frames.each_with_index do |rgba, idx|
+              samples.concat(enc.encode_frame(Kino::Video::Frame.from_rgba(rgba, width, height, index: idx)))
+            end
+            cfg = case codec
+                  when "avc1" then enc.avcc_config
+                  when "hvc1" then enc.hvcc_config
+                  when "av01" then enc.av1c_config
+                  else             Bytes.empty
+                  end
+          ensure
+            enc.close
+          end
+
+          samples.size.should eq(src_frames.size)
+          samples[0].keyframe.should be_true
+          samples[5].keyframe.should be_true
+
+          decoded = [] of Kino::Video::Frame
+          dec = Kino::HW::VideoDecoder.new(codec, cfg, width: width, height: height)
+          begin
+            samples.each_with_index do |sample, idx|
+              if frame = dec.decode_sample(sample.data, index: idx, keyframe: sample.keyframe)
+                decoded << frame
+              end
+            end
+          ensure
+            dec.close
+          end
+
+          decoded.size.should eq(src_frames.size)
+          decoded.each_with_index do |frame, idx|
+            frame.width.should eq(width)
+            frame.height.should eq(height)
+            frame.pixel_format.should eq(Kino::Video::PixelFormat::NV12)
+            rgb_psnr(src_frames[idx], frame.to_rgba, width, height).should be > 28.0
+          end
+
+          # Also verify bitstream conformance with ffmpeg when installed.
+          if ffmpeg
+            ext = case codec
+                  when "avc1" then ".h264"
+                  when "hvc1" then ".h265"
+                  else             ".ivf"
+                  end
+            tmp = File.tempfile("kino-hw-enc-#{codec}", ext)
+            begin
+              write_encoded_test_stream(tmp.path, codec, cfg, width, height, 5, samples)
+              err_io = IO::Memory.new
+              st = Process.run(ffmpeg, ["-v", "error", "-i", tmp.path, "-f", "null", "-"], output: Process::Redirect::Close, error: err_io)
+              st.success?.should be_true
+              err_io.to_s.strip.should eq("")
+            ensure
+              tmp.delete
+            end
+          end
+        end
+      end
+    end
   {% end %}
+end
+
+private def write_encoded_test_stream(
+  path : String,
+  codec : String,
+  cfg : Bytes,
+  width : Int32,
+  height : Int32,
+  fps : Int32,
+  samples : Array(Kino::HW::VideoEncoder::EncodedSample),
+) : Nil
+  be = IO::ByteFormat::BigEndian
+  le = IO::ByteFormat::LittleEndian
+  File.open(path, "wb") do |io|
+    case codec
+    when "avc1"
+      pos = 5
+      num_sps = (cfg[pos] & 0x1F_u8).to_i32; pos += 1
+      num_sps.times do
+        len = be.decode(UInt16, cfg[pos, 2]).to_i32; pos += 2
+        io.write(Bytes[0, 0, 0, 1]); io.write(cfg[pos, len]); pos += len
+      end
+      num_pps = cfg[pos].to_i32; pos += 1
+      num_pps.times do
+        len = be.decode(UInt16, cfg[pos, 2]).to_i32; pos += 2
+        io.write(Bytes[0, 0, 0, 1]); io.write(cfg[pos, len]); pos += len
+      end
+      samples.each { |s| Kino::HW::AnnexB.avcc_to_annex_b(s.data, io) }
+    when "hvc1"
+      pos = 22
+      num_arrays = cfg[pos].to_i32; pos += 1
+      num_arrays.times do
+        pos += 1
+        cnt = be.decode(UInt16, cfg[pos, 2]).to_i32; pos += 2
+        cnt.times do
+          len = be.decode(UInt16, cfg[pos, 2]).to_i32; pos += 2
+          io.write(Bytes[0, 0, 0, 1]); io.write(cfg[pos, len]); pos += len
+        end
+      end
+      samples.each { |s| Kino::HW::AnnexB.avcc_to_annex_b(s.data, io) }
+    else
+      fourcc = codec == "vp09" ? "VP90" : "AV01"
+      io.write("DKIF".to_slice)
+      io.write_bytes(0_u16, le)
+      io.write_bytes(32_u16, le)
+      io.write(fourcc.to_slice)
+      io.write_bytes(width.to_u16, le)
+      io.write_bytes(height.to_u16, le)
+      io.write_bytes(fps.to_u32, le)
+      io.write_bytes(1_u32, le)
+      io.write_bytes(samples.size.to_u32, le)
+      io.write_bytes(0_u32, le)
+      samples.each_with_index do |s, idx|
+        io.write_bytes(s.data.size.to_u32, le)
+        io.write_bytes(idx.to_u64, le)
+        io.write(s.data)
+      end
+    end
+  end
 end
 
 private def plane_psnr(a : Bytes, b : Bytes) : Float64
