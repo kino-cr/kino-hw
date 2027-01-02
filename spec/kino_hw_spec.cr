@@ -179,16 +179,18 @@ describe Kino::HW do
     {% elsif flag?(:linux) %}
       probe = Kino::HW::VAAPI.probe
       Kino::HW.decode_supported?("apch").should be_false
-      Kino::HW.decode_supported?("hvc1").should be_false
-      Kino::HW.decode_supported?("hev1").should be_false
-      Kino::HW.decode_supported?("av01").should be_false
-      Kino::HW.decode_supported?("av1").should be_false
       Kino::HW.decode_supported?("avc1").should eq(Kino::HW.decode_supported?("avc3"))
+      Kino::HW.decode_supported?("hvc1").should eq(Kino::HW.decode_supported?("hev1"))
       Kino::HW.decode_supported?("vp09").should eq(Kino::HW.decode_supported?("vp9"))
-      expected_vp9 = probe.available? && (probe.decode_profile_sets["vp09"]?.try(&.includes?(Kino::HW::VAAPI::VA_PROFILE_VP9_PROFILE0)) || false)
+      Kino::HW.decode_supported?("av01").should eq(Kino::HW.decode_supported?("av1"))
       expected_avc = probe.available? && probe.decode_profiles.has_key?("avc1")
-      Kino::HW.decode_supported?("vp09").should eq(expected_vp9)
+      expected_hevc = probe.available? && (probe.decode_profile_sets["hvc1"]?.try(&.includes?(Kino::HW::VAAPI::VA_PROFILE_HEVC_MAIN)) || false)
+      expected_vp9 = probe.available? && (probe.decode_profile_sets["vp09"]?.try(&.includes?(Kino::HW::VAAPI::VA_PROFILE_VP9_PROFILE0)) || false)
+      expected_av1 = probe.available? && (probe.decode_profile_sets["av01"]?.try(&.includes?(Kino::HW::VAAPI::VA_PROFILE_AV1_PROFILE0)) || false)
       Kino::HW.decode_supported?("avc1").should eq(expected_avc)
+      Kino::HW.decode_supported?("hvc1").should eq(expected_hevc)
+      Kino::HW.decode_supported?("vp09").should eq(expected_vp9)
+      Kino::HW.decode_supported?("av01").should eq(expected_av1)
       %w[avc1 avc3 hvc1 hev1 vp09 vp9 av01 av1 apch].each do |codec|
         Kino::HW.encode_supported?(codec).should be_false
       end
@@ -322,7 +324,7 @@ describe Kino::HW do
     end
   end
 
-  it "hardware-decodes ffmpeg AV1 samples via VideoToolbox when supported" do
+  it "hardware-decodes ffmpeg AV1 samples when supported" do
     next unless Kino::HW.available? && Kino::HW.decode_supported?("av01")
     ffmpeg = Process.find_executable("ffmpeg")
     next unless ffmpeg
@@ -494,6 +496,239 @@ describe Kino::HW do
   end
 
   {% if flag?(:linux) %}
+    it "hardware-decodes ffmpeg H.264 Baseline, Main, and High streams matching yuv420p reference frames" do
+      next unless Kino::HW.available? && Kino::HW.decode_supported?("avc1")
+      ffmpeg = Process.find_executable("ffmpeg")
+      next unless ffmpeg
+
+      [
+        ["-c:v", "libx264", "-profile:v", "baseline", "-bf", "0"],
+        ["-c:v", "libx264", "-profile:v", "main", "-bf", "3"],
+        ["-c:v", "libx264", "-profile:v", "high", "-bf", "3", "-refs", "4"],
+      ].each do |enc_args|
+        h264_tmp = File.tempfile("kino-hw-h264-ref", ".h264")
+        yuv_tmp = File.tempfile("kino-hw-h264-ref", ".yuv")
+        begin
+          enc_ok = Process.run(
+            ffmpeg,
+            ["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=1"] +
+            enc_args + ["-pix_fmt", "yuv420p", "-f", "h264", h264_tmp.path],
+            output: Process::Redirect::Close,
+            error: Process::Redirect::Close,
+          ).success?
+          next unless enc_ok
+
+          dec_ok = Process.run(
+            ffmpeg,
+            ["-y", "-v", "error", "-i", h264_tmp.path, "-f", "rawvideo", "-pix_fmt", "yuv420p", yuv_tmp.path],
+            output: Process::Redirect::Close,
+            error: Process::Redirect::Close,
+          ).success?
+          next unless dec_ok
+
+          nals = Kino::HW::AnnexB.split_nals(File.read(h264_tmp.path).to_slice)
+          sps = nals.find { |n| !n.empty? && (n[0] & 0x1F_u8) == 7_u8 }.not_nil!
+          pps = nals.find { |n| !n.empty? && (n[0] & 0x1F_u8) == 8_u8 }.not_nil!
+          avcc = Kino::HW::AnnexB.build_avcc(sps, pps)
+
+          poc_ctx = Kino::HW::VAAPI::H264Context.new
+          poc_ctx.load_avcc(avcc)
+
+          dec = Kino::HW::VideoDecoder.new("avc1", avcc)
+          frames = [] of Kino::Video::Frame
+          gop = [] of {Int32, Kino::Video::Frame}
+          begin
+            idx = 0
+            nals.each do |nal|
+              next if nal.empty?
+              t = nal[0] & 0x1F_u8
+              next unless t == 1_u8 || t == 5_u8
+              if t == 5_u8 && !gop.empty?
+                frames.concat(gop.sort_by(&.[0]).map(&.[1]))
+                gop.clear
+              end
+              prep = poc_ctx.prepare_picture([nal], idx.to_u32)
+              poc_ctx.commit_picture(prep, idx.to_u32)
+              au = Kino::HW::AnnexB.pack_avcc([nal])
+              if f = dec.decode_sample(au, index: idx, keyframe: t == 5_u8)
+                gop << {prep.top_poc, f}
+              end
+              idx += 1
+            end
+            frames.concat(gop.sort_by(&.[0]).map(&.[1]))
+          ensure
+            dec.close
+          end
+
+          ref_yuv = File.read(yuv_tmp.path).to_slice
+          y_sz = 320 * 240
+          uv_sz = 160 * 120
+          frame_sz = y_sz + uv_sz * 2
+          frames.size.should eq(ref_yuv.size // frame_sz)
+          y_out = Bytes.new(y_sz)
+          u_out = Bytes.new(uv_sz)
+          v_out = Bytes.new(uv_sz)
+          frames.each_with_index do |frame, i|
+            frame.pixel_format.should eq(Kino::Video::PixelFormat::NV12)
+            frame.to_i420(y_out, u_out, v_out)
+            base = i * frame_sz
+            plane_psnr(y_out, ref_yuv[base, y_sz]).should be > 45.0
+            plane_psnr(u_out, ref_yuv[base + y_sz, uv_sz]).should be > 45.0
+            plane_psnr(v_out, ref_yuv[base + y_sz + uv_sz, uv_sz]).should be > 45.0
+          end
+        ensure
+          h264_tmp.delete
+          yuv_tmp.delete
+        end
+      end
+    end
+
+    it "hardware-decodes ffmpeg HEVC Main streams matching yuv420p reference frames" do
+      next unless Kino::HW.available? && Kino::HW.decode_supported?("hvc1")
+      ffmpeg = Process.find_executable("ffmpeg")
+      next unless ffmpeg
+
+      hevc_tmp = File.tempfile("kino-hw-hevc-ref", ".h265")
+      yuv_tmp = File.tempfile("kino-hw-hevc-ref", ".yuv")
+      begin
+        enc_ok = Process.run(
+          ffmpeg,
+          [
+            "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=1",
+            "-c:v", "libx265", "-x265-params", "log-level=error", "-pix_fmt", "yuv420p", "-f", "hevc", hevc_tmp.path,
+          ],
+          output: Process::Redirect::Close,
+          error: Process::Redirect::Close,
+        ).success?
+        next unless enc_ok
+
+        dec_ok = Process.run(
+          ffmpeg,
+          ["-y", "-v", "error", "-i", hevc_tmp.path, "-f", "rawvideo", "-pix_fmt", "yuv420p", yuv_tmp.path],
+          output: Process::Redirect::Close,
+          error: Process::Redirect::Close,
+        ).success?
+        next unless dec_ok
+
+        nals = Kino::HW::AnnexB.split_nals(File.read(hevc_tmp.path).to_slice)
+        sps = nals.find { |n| n.size >= 2 && ((n[0] >> 1) & 0x3F_u8) == 33_u8 }.not_nil!
+        pps = nals.find { |n| n.size >= 2 && ((n[0] >> 1) & 0x3F_u8) == 34_u8 }.not_nil!
+
+        poc_ctx = Kino::HW::VAAPI::HEVCContext.new
+        poc_ctx.parse_sps(sps)
+        poc_ctx.parse_pps(pps)
+
+        dec = Kino::HW::VideoDecoder.new("hvc1")
+        dec.decode_sample(Kino::HW::AnnexB.pack_avcc([sps, pps]))
+        frames = [] of Kino::Video::Frame
+        gop = [] of {Int32, Kino::Video::Frame}
+        begin
+          idx = 0
+          nals.each do |nal|
+            next if nal.size < 2
+            nt = ((nal[0] >> 1) & 0x3F_u8).to_i32
+            next unless nt <= 21
+            if (nt == 19 || nt == 20) && !gop.empty?
+              frames.concat(gop.sort_by(&.[0]).map(&.[1]))
+              gop.clear
+            end
+            prep = poc_ctx.prepare_picture([nal], idx.to_u32)
+            poc_ctx.commit_picture(prep, idx.to_u32)
+            if f = dec.decode_sample(Kino::HW::AnnexB.pack_avcc([nal]), index: idx, keyframe: nt == 19 || nt == 20)
+              gop << {prep.poc, f}
+            end
+            idx += 1
+          end
+          frames.concat(gop.sort_by(&.[0]).map(&.[1]))
+        ensure
+          dec.close
+        end
+
+        ref_yuv = File.read(yuv_tmp.path).to_slice
+        y_sz = 320 * 240
+        uv_sz = 160 * 120
+        frame_sz = y_sz + uv_sz * 2
+        frames.size.should eq(ref_yuv.size // frame_sz)
+        y_out = Bytes.new(y_sz)
+        u_out = Bytes.new(uv_sz)
+        v_out = Bytes.new(uv_sz)
+        frames.each_with_index do |frame, i|
+          frame.pixel_format.should eq(Kino::Video::PixelFormat::NV12)
+          frame.to_i420(y_out, u_out, v_out)
+          base = i * frame_sz
+          plane_psnr(y_out, ref_yuv[base, y_sz]).should be > 45.0
+          plane_psnr(u_out, ref_yuv[base + y_sz, uv_sz]).should be > 45.0
+          plane_psnr(v_out, ref_yuv[base + y_sz + uv_sz, uv_sz]).should be > 45.0
+        end
+      ensure
+        hevc_tmp.delete
+        yuv_tmp.delete
+      end
+    end
+
+    it "hardware-decodes ffmpeg AV1 streams matching yuv420p reference frames" do
+      next unless Kino::HW.available? && Kino::HW.decode_supported?("av01")
+      ffmpeg = Process.find_executable("ffmpeg")
+      next unless ffmpeg
+
+      ivf_tmp = File.tempfile("kino-hw-av1-ref", ".ivf")
+      yuv_tmp = File.tempfile("kino-hw-av1-ref", ".yuv")
+      begin
+        enc_ok = Process.run(
+          ffmpeg,
+          [
+            "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=1",
+            "-c:v", "libsvtav1", "-preset", "8", "-pix_fmt", "yuv420p", ivf_tmp.path,
+          ],
+          output: Process::Redirect::Close,
+          error: Process::Redirect::Close,
+        ).success?
+        next unless enc_ok
+
+        dec_ok = Process.run(
+          ffmpeg,
+          ["-y", "-v", "error", "-i", ivf_tmp.path, "-f", "rawvideo", "-pix_fmt", "yuv420p", yuv_tmp.path],
+          output: Process::Redirect::Close,
+          error: Process::Redirect::Close,
+        ).success?
+        next unless dec_ok
+
+        w, h, packets = extract_ivf_packets(File.read(ivf_tmp.path).to_slice)
+        ref_yuv = File.read(yuv_tmp.path).to_slice
+        y_sz = w * h
+        uv_sz = ((w + 1) // 2) * ((h + 1) // 2)
+        frame_sz = y_sz + uv_sz * 2
+
+        frames = [] of Kino::Video::Frame
+        dec = Kino::HW::VideoDecoder.new("av01", width: w, height: h)
+        begin
+          packets.each_with_index do |pkt, idx|
+            if frame = dec.decode_sample(pkt, pts: idx / 25.0, duration: 1.0 / 25.0, index: idx)
+              frames << frame
+            end
+          end
+        ensure
+          dec.close
+        end
+
+        frames.size.should eq(ref_yuv.size // frame_sz)
+        y_out = Bytes.new(y_sz)
+        u_out = Bytes.new(uv_sz)
+        v_out = Bytes.new(uv_sz)
+        frames.each_with_index do |frame, i|
+          frame.pixel_format.should eq(Kino::Video::PixelFormat::NV12)
+          frame.to_i420(y_out, u_out, v_out)
+          base = i * frame_sz
+          plane_psnr(y_out, ref_yuv[base, y_sz]).should be > 45.0
+          plane_psnr(u_out, ref_yuv[base + y_sz, uv_sz]).should be > 45.0
+          plane_psnr(v_out, ref_yuv[base + y_sz + uv_sz, uv_sz]).should be > 45.0
+        end
+      ensure
+        ivf_tmp.delete
+        yuv_tmp.delete
+      end
+    end
+
     it "matches libva 2.22 C ABI struct sizes and builds H.264 VA-API parameter buffers" do
       sizeof(Kino::HW::VAAPI::VAImageFormat).should eq(48)
       sizeof(Kino::HW::VAAPI::VAImage).should eq(120)
@@ -504,6 +739,15 @@ describe Kino::HW do
       sizeof(Kino::HW::VAAPI::LibH264::VAPictureParameterBufferH264).should eq(672)
       sizeof(Kino::HW::VAAPI::LibH264::VAIQMatrixBufferH264).should eq(240)
       sizeof(Kino::HW::VAAPI::LibH264::VASliceParameterBufferH264).should eq(3128)
+      sizeof(Kino::HW::VAAPI::LibHEVC::VAPictureHEVC).should eq(28)
+      sizeof(Kino::HW::VAAPI::LibHEVC::VAPictureParameterBufferHEVC).should eq(604)
+      sizeof(Kino::HW::VAAPI::LibHEVC::VAIQMatrixBufferHEVC).should eq(1016)
+      sizeof(Kino::HW::VAAPI::LibHEVC::VASliceParameterBufferHEVC).should eq(264)
+      sizeof(Kino::HW::VAAPI::LibAV1::VASegmentationStructAV1).should eq(156)
+      sizeof(Kino::HW::VAAPI::LibAV1::VAFilmGrainStructAV1).should eq(176)
+      sizeof(Kino::HW::VAAPI::LibAV1::VAWarpedMotionParamsAV1).should eq(56)
+      sizeof(Kino::HW::VAAPI::LibAV1::VADecPictureParameterBufferAV1).should eq(1160)
+      sizeof(Kino::HW::VAAPI::LibAV1::VASliceParameterBufferAV1).should eq(40)
 
       # Synthesize a High-profile 320x240 SPS (profile_idc=100, POC type 0, max_ref=4)
       # and CABAC+8x8dct PPS, plus IDR, P, and B slices to verify DPB + RefPicList0/1.

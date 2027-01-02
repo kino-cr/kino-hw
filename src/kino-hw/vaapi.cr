@@ -1,5 +1,7 @@
 {% if flag?(:linux) %}
+  require "./vaapi/av1"
   require "./vaapi/h264"
+  require "./vaapi/hevc"
   require "./vaapi/vp9"
 
   module Kino::HW
@@ -245,8 +247,12 @@
         when VA_PROFILE_H264_HIGH                 then 30
         when VA_PROFILE_H264_MAIN                 then 20
         when VA_PROFILE_H264_CONSTRAINED_BASELINE then 10
+        when VA_PROFILE_HEVC_MAIN                 then 30
+        when VA_PROFILE_HEVC_MAIN10               then 10
         when VA_PROFILE_VP9_PROFILE0              then 30
         when VA_PROFILE_VP9_PROFILE2              then 10
+        when VA_PROFILE_AV1_PROFILE0              then 30
+        when VA_PROFILE_AV1_PROFILE1              then 10
         else                                           10
         end
       end
@@ -424,6 +430,18 @@
         end
       when "avc1"
         probe.decode_profiles.has_key?("avc1")
+      when "hvc1"
+        if pset = probe.decode_profile_sets["hvc1"]?
+          pset.includes?(VAAPI::VA_PROFILE_HEVC_MAIN)
+        else
+          false
+        end
+      when "av01"
+        if pset = probe.decode_profile_sets["av01"]?
+          pset.includes?(VAAPI::VA_PROFILE_AV1_PROFILE0)
+        else
+          false
+        end
       else
         false
       end
@@ -462,6 +480,8 @@
       @staging_height : Int32 = 0
       @vp9 : VAAPI::VP9Context? = nil
       @h264 : VAAPI::H264Context? = nil
+      @hevc : VAAPI::HEVCContext? = nil
+      @av1 : VAAPI::AV1Context? = nil
 
       def initialize(@codec : String, codec_config : Bytes = Bytes.empty, *, @width : Int32 = 0, @height : Int32 = 0)
         probe = VAAPI.probe
@@ -482,6 +502,15 @@
           h264.load_avcc(codec_config) unless codec_config.empty?
           @nal_length_size = h264.nal_length_size
           @h264 = h264
+        elsif @norm_codec == "hvc1"
+          hevc = VAAPI::HEVCContext.new
+          hevc.load_hvcc(codec_config) unless codec_config.empty?
+          @nal_length_size = hevc.nal_length_size
+          @hevc = hevc
+        elsif @norm_codec == "av01"
+          av1 = VAAPI::AV1Context.new
+          av1.load_av1c(codec_config) unless codec_config.empty?
+          @av1 = av1
         end
 
         profile = select_va_profile(probe, norm)
@@ -527,6 +556,18 @@
           elsif @width > 0 && @height > 0
             allocate_surfaces!((@width + 15) & ~15, (@height + 15) & ~15, 20)
           end
+        elsif @norm_codec == "hvc1"
+          if sps = @hevc.try(&.active_sps)
+            allocate_surfaces!(sps.width, sps.height, 20)
+          elsif @width > 0 && @height > 0
+            allocate_surfaces!((@width + 15) & ~15, (@height + 15) & ~15, 20)
+          end
+        elsif @norm_codec == "av01"
+          if seq = @av1.try(&.seq_header)
+            allocate_surfaces!(seq.max_frame_width_minus_1 + 1, seq.max_frame_height_minus_1 + 1, 14)
+          elsif @width > 0 && @height > 0
+            allocate_surfaces!(@width, @height, 14)
+          end
         end
       end
 
@@ -540,6 +581,10 @@
           decode_vp9_sample(sample, pts: pts, duration: duration, index: index, keyframe: keyframe)
         when "avc1"
           decode_h264_sample(sample, pts: pts, duration: duration, index: index, keyframe: keyframe)
+        when "hvc1"
+          decode_hevc_sample(sample, pts: pts, duration: duration, index: index, keyframe: keyframe)
+        when "av01"
+          decode_av1_sample(sample, pts: pts, duration: duration, index: index, keyframe: keyframe)
         else
           raise Error.new("VA-API decoding for '#{@codec}' is not implemented")
         end
@@ -582,6 +627,242 @@
           return VAAPI::VA_PROFILE_H264_CONSTRAINED_BASELINE if pset.includes?(VAAPI::VA_PROFILE_H264_CONSTRAINED_BASELINE)
         end
         probe.decode_profiles[norm]?
+      end
+
+      private def decode_av1_sample(
+        sample : Bytes,
+        *,
+        pts : Float64,
+        duration : Float64,
+        index : Int32,
+        keyframe : Bool,
+      ) : Kino::Video::Frame?
+        av1 = @av1 || raise Error.new("AV1 decoder state not initialized")
+        obus = av1.parse_obus(sample)
+        shown_frame : Kino::Video::Frame? = nil
+        pending_hdr : VAAPI::AV1Context::ParsedHeader? = nil
+        pending_tgs = [] of VAAPI::AV1Context::TileGroup
+
+        flush_pending = -> do
+          if hdr = pending_hdr
+            unless pending_tgs.empty?
+              if f = submit_av1_frame!(av1, hdr, pending_tgs, pts: pts, duration: duration, index: index, keyframe: keyframe)
+                shown_frame = f
+              end
+            end
+            pending_hdr = nil
+            pending_tgs.clear
+          end
+        end
+
+        obus.each do |obu|
+          case obu.obu_type
+          when 1 # OBU_SEQUENCE_HEADER
+            flush_pending.call
+            av1.parse_sequence_header(obu.payload)
+          when 3 # OBU_FRAME_HEADER
+            flush_pending.call
+            hdr = av1.parse_frame_header(obu.payload)
+            if hdr.show_existing_frame
+              if f = show_existing_av1_frame(av1, hdr, pts: pts, duration: duration, index: index, keyframe: keyframe)
+                shown_frame = f
+              end
+            else
+              pending_hdr = hdr
+            end
+          when 4 # OBU_TILE_GROUP
+            if hdr = pending_hdr
+              pending_tgs << av1.parse_tile_group(obu.payload, hdr)
+            end
+          when 6 # OBU_FRAME (header + tile group)
+            flush_pending.call
+            hdr = av1.parse_frame_header(obu.payload)
+            if hdr.show_existing_frame
+              if f = show_existing_av1_frame(av1, hdr, pts: pts, duration: duration, index: index, keyframe: keyframe)
+                shown_frame = f
+              end
+            else
+              tg_slice = obu.payload[hdr.header_byte_size..]
+              tg = av1.parse_tile_group(tg_slice, hdr)
+              if f = submit_av1_frame!(av1, hdr, [tg], pts: pts, duration: duration, index: index, keyframe: keyframe)
+                shown_frame = f
+              end
+            end
+          end
+        end
+
+        flush_pending.call
+        shown_frame
+      end
+
+      private def show_existing_av1_frame(
+        av1 : VAAPI::AV1Context,
+        hdr : VAAPI::AV1Context::ParsedHeader,
+        *,
+        pts : Float64,
+        duration : Float64,
+        index : Int32,
+        keyframe : Bool,
+      ) : Kino::Video::Frame?
+        rs = av1.ref_slots[hdr.frame_to_show_map_idx]
+        return nil if rs.surface_id == VAAPI::VA_INVALID_ID
+        seq = av1.seq_header
+        read_surface_nv12(
+          rs.surface_id,
+          hdr.upscaled_width,
+          hdr.height,
+          pts: pts,
+          duration: duration,
+          index: index,
+          keyframe: keyframe || rs.frame_type == 0,
+          color_space: seq ? seq.kino_color_space : ColorSpace::BT709,
+          color_range: seq ? seq.kino_color_range : ColorRange::Limited,
+        )
+      end
+
+      private def submit_av1_frame!(
+        av1 : VAAPI::AV1Context,
+        hdr : VAAPI::AV1Context::ParsedHeader,
+        tile_groups : Array(VAAPI::AV1Context::TileGroup),
+        *,
+        pts : Float64,
+        duration : Float64,
+        index : Int32,
+        keyframe : Bool,
+      ) : Kino::Video::Frame?
+        seq = av1.seq_header || raise Error.new("AV1 sequence header missing")
+        out_w = hdr.upscaled_width
+        out_h = hdr.height
+        alloc_w = Math.max(out_w, seq.max_frame_width_minus_1 + 1)
+        alloc_h = Math.max(out_h, seq.max_frame_height_minus_1 + 1)
+
+        if @surfaces.empty? || alloc_w > @alloc_width || alloc_h > @alloc_height ||
+           (hdr.frame_type == 0 && hdr.show_frame && (alloc_w != @alloc_width || alloc_h != @alloc_height))
+          av1.reset_surfaces if hdr.frame_type == 0 || @surfaces.empty?
+          allocate_surfaces!(alloc_w, alloc_h, 14)
+        end
+
+        target_surface = av1.pick_free_surface(@surfaces)
+        display_surface = hdr.apply_grain ? av1.pick_free_surface(@surfaces, exclude: target_surface) : target_surface
+
+        pic = hdr.pic_param
+        pic.current_frame = target_surface
+        pic.current_display_picture = display_surface
+
+        buf_ids = Array(UInt32).new(1 + tile_groups.size * 2)
+        begin
+          buf_ids << create_buffer!(VAAPI::VA_PICTURE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibAV1::VADecPictureParameterBufferAV1).to_u32, pointerof(pic).as(Void*))
+          tile_groups.each do |tg|
+            next if tg.tiles.empty?
+            buf_ids << create_buffer!(
+              VAAPI::VA_SLICE_PARAMETER_BUFFER_TYPE,
+              sizeof(VAAPI::LibAV1::VASliceParameterBufferAV1).to_u32,
+              tg.tiles.to_unsafe.as(Void*),
+              num_elements: tg.tiles.size.to_u32,
+            )
+            buf_ids << create_buffer!(VAAPI::VA_SLICE_DATA_BUFFER_TYPE, tg.data.size.to_u32, tg.data.to_unsafe.as(Void*))
+          end
+
+          submit_picture_array!(display_surface, buf_ids)
+        ensure
+          buf_ids.reverse_each do |bid|
+            @syms.va_destroy_buffer.call(@display, bid)
+          end
+        end
+
+        av1.update_references(hdr, target_surface)
+
+        if hdr.show_frame
+          read_surface_nv12(
+            display_surface,
+            out_w,
+            out_h,
+            pts: pts,
+            duration: duration,
+            index: index,
+            keyframe: keyframe || hdr.frame_type == 0,
+            color_space: seq.kino_color_space,
+            color_range: seq.kino_color_range,
+          )
+        else
+          nil
+        end
+      end
+
+      private def decode_hevc_sample(
+        sample : Bytes,
+        *,
+        pts : Float64,
+        duration : Float64,
+        index : Int32,
+        keyframe : Bool,
+      ) : Kino::Video::Frame?
+        hevc = @hevc || raise Error.new("HEVC decoder state not initialized")
+        nals = hevc.extract_nals(sample)
+        slice_nals = [] of Bytes
+
+        nals.each do |nal|
+          next if nal.size < 2
+          nal_type = ((nal[0] >> 1) & 0x3F_u8).to_i32
+          case nal_type
+          when 33 then hevc.parse_sps(nal)
+          when 34 then hevc.parse_pps(nal)
+          when 0..21
+            slice_nals << nal
+          end
+        end
+        return nil if slice_nals.empty?
+
+        first_slice = hevc.parse_slice(slice_nals.first)
+        pps = hevc.pps_map[first_slice.pps_id]? || raise Error.new("Unknown HEVC PPS id #{first_slice.pps_id}")
+        sps = hevc.sps_map[pps.sps_id]? || raise Error.new("Unknown HEVC SPS id #{pps.sps_id}")
+
+        if @surfaces.empty? || sps.width != @alloc_width || sps.height != @alloc_height
+          hevc.reset_dpb
+          allocate_surfaces!(sps.width, sps.height, 20)
+        end
+
+        target_surface = hevc.pick_free_surface(@surfaces)
+        prepared = hevc.prepare_picture(slice_nals, target_surface)
+
+        pic_param = prepared.pic_param
+        buf_ids = Array(UInt32).new(2 + prepared.slice_params.size * 2)
+        begin
+          buf_ids << create_buffer!(VAAPI::VA_PICTURE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibHEVC::VAPictureParameterBufferHEVC).to_u32, pointerof(pic_param).as(Void*))
+          if iq = prepared.iq_matrix
+            iq_buf = iq
+            buf_ids << create_buffer!(VAAPI::VA_IQ_MATRIX_BUFFER_TYPE, sizeof(VAAPI::LibHEVC::VAIQMatrixBufferHEVC).to_u32, pointerof(iq_buf).as(Void*))
+          end
+
+          prepared.slice_params.each_with_index do |sp, idx|
+            slice_p = sp
+            nal = prepared.slice_nals[idx]
+            buf_ids << create_buffer!(VAAPI::VA_SLICE_PARAMETER_BUFFER_TYPE, sizeof(VAAPI::LibHEVC::VASliceParameterBufferHEVC).to_u32, pointerof(slice_p).as(Void*))
+            buf_ids << create_buffer!(VAAPI::VA_SLICE_DATA_BUFFER_TYPE, nal.size.to_u32, nal.to_unsafe.as(Void*))
+          end
+
+          submit_picture_array!(target_surface, buf_ids)
+        ensure
+          buf_ids.reverse_each do |bid|
+            @syms.va_destroy_buffer.call(@display, bid)
+          end
+        end
+
+        hevc.commit_picture(prepared, target_surface)
+
+        read_surface_nv12(
+          target_surface,
+          sps.display_width,
+          sps.display_height,
+          crop_left: sps.crop_left_px,
+          crop_top: sps.crop_top_px,
+          pts: pts,
+          duration: duration,
+          index: index,
+          keyframe: keyframe || prepared.keyframe,
+          color_space: sps.display_height >= 720 ? ColorSpace::BT709 : ColorSpace::BT601,
+          color_range: ColorRange::Limited,
+        )
       end
 
       private def decode_h264_sample(
@@ -757,11 +1038,11 @@
         shown_frame
       end
 
-      private def create_buffer!(buf_type : Int32, size : UInt32, data : Void*) : UInt32
+      private def create_buffer!(buf_type : Int32, size : UInt32, data : Void*, num_elements : UInt32 = 1_u32) : UInt32
         buf_id = VAAPI::VA_INVALID_ID
-        rc = @syms.va_create_buffer.call(@display, @context_id, buf_type, size, 1_u32, data, pointerof(buf_id))
+        rc = @syms.va_create_buffer.call(@display, @context_id, buf_type, size, num_elements, data, pointerof(buf_id))
         unless rc == VAAPI::VA_STATUS_SUCCESS
-          raise Error.new("vaCreateBuffer(type=#{buf_type}, size=#{size}) failed (#{rc})")
+          raise Error.new("vaCreateBuffer(type=#{buf_type}, size=#{size}, count=#{num_elements}) failed (#{rc})")
         end
         buf_id
       end

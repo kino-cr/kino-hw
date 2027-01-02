@@ -1043,10 +1043,19 @@
           end
 
           if entry = target
-            list.delete(entry)
             insert_at = Math.min(ref_idx, list.size)
             list.insert(insert_at, entry)
             ref_idx += 1
+            # H.264 §8.2.4.3.1: only remove duplicate occurrences AFTER ref_idx
+            # (never before, so weighted-pred duplicate refs in L0/L1 are preserved).
+            k = ref_idx
+            while k < list.size
+              if list[k].surface_id == entry.surface_id
+                list.delete_at(k)
+              else
+                k += 1
+              end
+            end
           end
         end
 
