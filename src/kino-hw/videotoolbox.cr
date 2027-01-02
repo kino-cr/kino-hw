@@ -225,6 +225,12 @@
     CODEC_HEVC              = 0x68766331_u32 # 'hvc1'
     CODEC_VP9               = 0x76703039_u32 # 'vp09'
     CODEC_AV1               = 0x61763031_u32 # 'av01'
+    CODEC_PRORES_422_HQ     = 0x61706368_u32 # 'apch'
+    CODEC_PRORES_422        = 0x6170636E_u32 # 'apcn'
+    CODEC_PRORES_422_LT     = 0x61706373_u32 # 'apcs'
+    CODEC_PRORES_422_PROXY  = 0x6170636F_u32 # 'apco'
+    CODEC_PRORES_4444       = 0x61703468_u32 # 'ap4h'
+    CODEC_PRORES_4444_XQ    = 0x61703478_u32 # 'ap4x'
     CF_NUMBER_SINT32        =          3_i64
     CF_STRING_ENCODING_UTF8 = 0x08000100_u32
 
@@ -251,12 +257,26 @@
       case codec
       when "avc1", "avc3", "hvc1", "hev1"
         true
+      when "apch", "apcn", "apcs", "apco", "ap4h", "ap4x"
+        true
       when "vp09", "vp9"
         probe_hw_decode_supported(CODEC_VP9)
       when "av01", "av1"
         probe_hw_decode_supported(CODEC_AV1)
       else
         false
+      end
+    end
+
+    protected def self.prores_codec_type(codec : String) : UInt32?
+      case codec
+      when "apch" then CODEC_PRORES_422_HQ
+      when "apcn" then CODEC_PRORES_422
+      when "apcs" then CODEC_PRORES_422_LT
+      when "apco" then CODEC_PRORES_422_PROXY
+      when "ap4h" then CODEC_PRORES_4444
+      when "ap4x" then CODEC_PRORES_4444_XQ
+      else             nil
       end
     end
 
@@ -542,9 +562,28 @@
           create_vp9_format_description!(config)
         when "av01", "av1"
           create_av1_format_description!(config)
+        when "apch", "apcn", "apcs", "apco", "ap4h", "ap4x"
+          create_prores_format_description!
         else
           create_h264_format_description!(config)
         end
+      end
+
+      private def create_prores_format_description! : Nil
+        codec_type = Kino::HW.prores_codec_type(@codec) || raise Error.new("Unsupported ProRes codec: #{@codec}")
+        raise Error.new("ProRes VideoDecoder requires positive width and height") unless @width > 0 && @height > 0
+
+        desc = Pointer(Void).null
+        status = LibVideoToolbox.cm_video_format_description_create(
+          Pointer(Void).null,
+          codec_type,
+          @width,
+          @height,
+          Pointer(Void).null,
+          pointerof(desc),
+        )
+        raise Error.new("CMVideoFormatDescriptionCreate failed for ProRes #{@codec} (#{status})") unless status == 0
+        @format_desc = desc
       end
 
       private def create_vp9_format_description!(vpcc : Bytes) : Nil

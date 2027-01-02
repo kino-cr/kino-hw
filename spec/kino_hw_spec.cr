@@ -160,6 +160,9 @@ describe Kino::HW do
       Kino::HW.decode_supported?("avc3").should be_true
       Kino::HW.decode_supported?("hvc1").should be_true
       Kino::HW.decode_supported?("hev1").should be_true
+      %w[apch apcn apcs apco ap4h ap4x].each do |fourcc|
+        Kino::HW.decode_supported?(fourcc).should be_true
+      end
     end
   end
 
@@ -328,6 +331,59 @@ describe Kino::HW do
       rgba.any? { |byte| byte != 0_u8 && byte != 255_u8 }.should be_true
     ensure
       mp4_tmp.delete
+    end
+  end
+
+  it "hardware-decodes ffmpeg ProRes samples via VideoToolbox when supported" do
+    next unless Kino::HW.available? && Kino::HW.decode_supported?("apch")
+    ffmpeg = Process.find_executable("ffmpeg")
+    next unless ffmpeg
+
+    [
+      {"apco", "0", "yuv422p10le"},
+      {"apch", "3", "yuv422p10le"},
+      {"ap4h", "4", "yuva444p10le"},
+    ].each do |fourcc, profile_num, pix_fmt|
+      mov_tmp = File.tempfile("kino-hw-prores-#{fourcc}", ".mov")
+      begin
+        status = Process.run(
+          ffmpeg,
+          [
+            "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30:duration=0.15",
+            "-c:v", "prores_ks", "-profile:v", profile_num, "-pix_fmt", pix_fmt,
+            mov_tmp.path,
+          ],
+          output: Process::Redirect::Close,
+          error: Process::Redirect::Close,
+        )
+        next unless status.success?
+
+        mov_bytes = File.read(mov_tmp.path).to_slice
+        samples = extract_mp4_samples(mov_bytes)
+        samples.size.should be >= 3
+
+        frames = [] of Kino::Video::Frame
+        dec = Kino::HW::VideoDecoder.new(fourcc, width: 160, height: 120)
+        begin
+          samples.each_with_index do |sample, idx|
+            if frame = dec.decode_sample(sample, pts: idx / 30.0, duration: 1.0 / 30.0, index: idx, keyframe: true)
+              frames << frame
+            end
+          end
+        ensure
+          dec.close
+        end
+
+        frames.size.should eq(samples.size)
+        frames.first.width.should eq(160)
+        frames.first.height.should eq(120)
+        frames.first.pixel_format.should eq(Kino::Video::PixelFormat::NV12)
+        rgba = frames.first.to_rgba
+        rgba.any? { |byte| byte != 0_u8 && byte != 255_u8 }.should be_true
+      ensure
+        mov_tmp.delete
+      end
     end
   end
 end
