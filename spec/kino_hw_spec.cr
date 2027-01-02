@@ -150,12 +150,15 @@ describe Kino::HW do
     end
   end
 
-  it "probes VP9 and AV1 decode support cleanly without crashing" do
+  it "honestly reports decode_supported? and encode_supported? per platform backend" do
     Kino::HW.decode_supported?("vp09").should eq(Kino::HW.decode_supported?("vp9"))
     Kino::HW.decode_supported?("av01").should eq(Kino::HW.decode_supported?("av1"))
     Kino::HW.decode_supported?("unknown_codec").should be_false
+    Kino::HW.encode_supported?("unknown_codec").should be_false
 
-    if Kino::HW.available?
+    {% if flag?(:darwin) %}
+      Kino::HW.available?.should be_true
+      Kino::HW.backend_name.should eq("VideoToolbox")
       Kino::HW.decode_supported?("avc1").should be_true
       Kino::HW.decode_supported?("avc3").should be_true
       Kino::HW.decode_supported?("hvc1").should be_true
@@ -163,7 +166,17 @@ describe Kino::HW do
       %w[apch apcn apcs apco ap4h ap4x].each do |fourcc|
         Kino::HW.decode_supported?(fourcc).should be_true
       end
-    end
+      Kino::HW.encode_supported?("avc1").should be_true
+      Kino::HW.encode_supported?("hvc1").should be_true
+      Kino::HW.encode_supported?("vp09").should be_false
+    {% else %}
+      # VA-API, Media Foundation, and fallback backends do not yet implement
+      # hardware decode/encode pipelines, so they must honestly report false.
+      %w[avc1 avc3 hvc1 hev1 vp09 vp9 av01 av1 apch].each do |codec|
+        Kino::HW.decode_supported?(codec).should be_false
+        Kino::HW.encode_supported?(codec).should be_false
+      end
+    {% end %}
   end
 
   it "alpha-blends RGBA overlays onto frames with clipping via Frame#composite_rgba" do

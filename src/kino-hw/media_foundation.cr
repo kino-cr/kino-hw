@@ -204,15 +204,15 @@
     end
 
     def self.decode_supported?(codec : String) : Bool
-      norm = MediaFoundation.normalize_codec(codec)
-      return false unless norm
-      MediaFoundation.probe.decode_codecs.includes?(norm)
+      # Media Foundation MFT decoding pipeline is not yet implemented (VideoDecoder#initialize
+      # always raises), so honestly report false so callers fall back to software directly.
+      false
     end
 
     def self.encode_supported?(codec : String) : Bool
-      norm = MediaFoundation.normalize_codec(codec)
-      return false unless norm
-      MediaFoundation.probe.encode_codecs.includes?(norm)
+      # Media Foundation MFT encoding pipeline is not yet implemented (VideoEncoder#initialize
+      # always raises), so honestly report false so callers fall back to software directly.
+      false
     end
 
     # Windows Media Foundation / DXVA hardware decoder interface with clean

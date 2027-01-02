@@ -368,15 +368,15 @@
     end
 
     def self.decode_supported?(codec : String) : Bool
-      norm = VAAPI.normalize_codec(codec)
-      return false unless norm
-      VAAPI.probe.decode_codecs.includes?(norm)
+      # VA-API slice parameter submission is not yet implemented (VideoDecoder#decode_sample
+      # always raises), so honestly report false so callers fall back to software directly.
+      false
     end
 
     def self.encode_supported?(codec : String) : Bool
-      norm = VAAPI.normalize_codec(codec)
-      return false unless norm
-      VAAPI.probe.encode_codecs.includes?(norm)
+      # VA-API encode submission is not yet implemented (VideoEncoder#encode_frame
+      # always raises), so honestly report false so callers fall back to software directly.
+      false
     end
 
     # Linux VA-API hardware video decoder managing DRM render-node display,
